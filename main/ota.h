@@ -65,6 +65,12 @@ esp_err_t ota_stop(otaHandle_t *handle);
  */
 esp_err_t ota_update(void *data, size_t size);
 
+/**
+ * @brief Confirm running OTA image as valid if in PENDING_VERIFY state.
+ *        Safe no-op when rollback is disabled or image is already valid.
+ */
+void ota_confirm_running_app(void);
+
 #ifdef __cplusplus
 }
 #endif

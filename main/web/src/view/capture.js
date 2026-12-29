@@ -215,13 +215,13 @@ function Capture() {
                     this.triggerMode = 0; // Disabled when trigger capture is off
                 }
                 // Convert register values to display values
-                this.pirSens = res.sens || 15; // No conversion needed
+                this.pirSens = res.sens ?? 15; // No conversion needed
                 // Blind time: display = (reg * 0.5) + 0.5
-                this.pirBlind = ((res.blind || 3) * 0.5) + 0.5;
+                this.pirBlind = ((res.blind ?? 3) * 0.5) + 0.5;
                 // Pulse count: display = reg + 1
-                this.pirPulse = (res.pulse || 1) + 1;
+                this.pirPulse = (res.pulse ?? 1) + 1;
                 // Window time: display = (reg * 2) + 2
-                this.pirWindow = ((res.window || 0) * 2) + 2;
+                this.pirWindow = ((res.window ?? 0) * 2) + 2;
                 this.triggerMount = true;
             } catch (error) {
                 console.error('Failed to get trigger info:', error);

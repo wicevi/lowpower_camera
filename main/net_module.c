@@ -12,6 +12,7 @@
 #include "esp_sleep.h"
 #include "session_log.h"
 #include "sleep.h"
+#include "ota.h"
 #include "wifi_iperf.h"
 
 #define TAG "-->NET_MODULE"  // Logging tag for network module
@@ -116,6 +117,7 @@ void netModule_check(void)
     set_netmod(&device, g_NetModule.mode);
     g_NetModule.check_flag = 1;
 
+    ota_confirm_running_app();
     esp_sleep_enable_timer_wakeup(100000ULL);
     session_log_close_for_sleep();
     esp_deep_sleep_start();

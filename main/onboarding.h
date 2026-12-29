@@ -1,9 +1,9 @@
 /**
  * @file onboarding.h
- * @brief HaLowLink device onboarding - receive cloud configuration via default MQTT topic
+ * @brief Cloud device onboarding - receive configuration via default MQTT topic
  *
- * Handles the CamThinkAI camera onboarding process onto the HaLowLink network.
- * Default MQTT broker: provisioncamthink.qa.halow.link:1883
+ * Handles camera onboarding via the default MQTT broker and topic.
+ * Default MQTT broker: broker.sample.com:1883
  * Default topic:      camera/{cameramac}/default
  *
  * Flow:

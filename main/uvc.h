@@ -4,8 +4,9 @@
 #include "esp_err.h"
 #include "usb_stream.h"
 #include "esp_camera.h"
+#include "board_hw.h"
 
-#define USB_POWER_IO (3)
+#define USB_POWER_IO ((uint8_t)board_hw_usb_power_io())
 
 /**
  * @brief Initialize UVC subsystem

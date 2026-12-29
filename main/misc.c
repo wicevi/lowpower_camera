@@ -139,6 +139,8 @@ typedef struct mdMisc {
 } mdMisc_t;
 
 static mdMisc_t g_misc = {0};
+static bool s_sensor_pwr_on = false;
+static int64_t s_sensor_pwr_on_us = 0;
 
 static void button_press_down_cb(void *arg, void *priv)
 {
@@ -444,10 +446,18 @@ static void adc_start()
     } else {
         ESP_LOGW(TAG, "adc calibration init failed");
     }
-    misc_io_cfg(LIGHT_POWER_IO, 0, 1);
-    misc_io_set(LIGHT_POWER_IO, LIGHT_POWER_ON);
-    misc_io_cfg(BATTERY_POWER_IO, 0, 1);
-    misc_io_set(BATTERY_POWER_IO, BATTERY_POWER_ON);
+    if (LIGHT_POWER_IO == SENSOR_POWER_IO) {
+        misc_sensor_power_on(0);
+    } else {
+        misc_io_cfg(LIGHT_POWER_IO, 0, 1);
+        misc_io_set(LIGHT_POWER_IO, LIGHT_POWER_ON);
+    }
+    if (BATTERY_POWER_IO == SENSOR_POWER_IO) {
+        misc_sensor_power_on(0);
+    } else {
+        misc_io_cfg(BATTERY_POWER_IO, 0, 1);
+        misc_io_set(BATTERY_POWER_IO, BATTERY_POWER_ON);
+    }
     // misc_io_cfg(TYPEC_DET_IO, 1, 1);
 }
 
@@ -492,6 +502,53 @@ void misc_io_cfg(uint8_t io, bool input, bool pulldown)
         .pull_up_en = !pulldown,
     };
     gpio_config(&config);
+}
+
+void misc_sensor_power_on(uint32_t min_settle_ms)
+{
+    uint8_t pwr_io = SENSOR_POWER_IO;
+
+    if (!s_sensor_pwr_on) {
+        misc_io_cfg(pwr_io, 0, 0);
+        misc_io_set(pwr_io, 1);
+        s_sensor_pwr_on = true;
+        s_sensor_pwr_on_us = esp_timer_get_time();
+        if (min_settle_ms > 0) {
+            TickType_t ticks = pdMS_TO_TICKS(min_settle_ms);
+            if (ticks == 0) {
+                ticks = 1;
+            }
+            vTaskDelay(ticks);
+        }
+        return;
+    }
+
+    if (min_settle_ms > 0) {
+        int64_t elapsed_us = esp_timer_get_time() - s_sensor_pwr_on_us;
+        int64_t min_us = (int64_t)min_settle_ms * 1000LL;
+        if (elapsed_us < min_us) {
+            uint32_t remain_ms = (uint32_t)((min_us - elapsed_us + 999LL) / 1000LL);
+            TickType_t ticks = pdMS_TO_TICKS(remain_ms);
+            if (ticks == 0) {
+                ticks = 1;
+            }
+            vTaskDelay(ticks);
+        }
+    }
+}
+
+void misc_sensor_power_off(void)
+{
+    uint8_t pwr_io = SENSOR_POWER_IO;
+    misc_io_cfg(pwr_io, 0, 0);
+    misc_io_set(pwr_io, 0);
+    s_sensor_pwr_on = false;
+    s_sensor_pwr_on_us = 0;
+}
+
+bool misc_sensor_power_is_on(void)
+{
+    return s_sensor_pwr_on;
 }
 
 uint8_t misc_get_light_value_rate()
@@ -627,6 +684,9 @@ void misc_flash_led_open()
 
 void misc_flash_led_close()
 {
+    if (!g_misc.led.mutex) {
+        return;
+    }
     xSemaphoreTake(g_misc.led.mutex, portMAX_DELAY);
     if(g_misc.led.mode != LED_MODE_FLASH){
         xSemaphoreGive(g_misc.led.mutex);
@@ -882,8 +942,7 @@ static void misc_task()
 void misc_open(uint8_t* mode)
 {
     // memset(&g_misc, 0, sizeof(g_misc));
-    misc_io_cfg(SENSOR_POWER_IO, 0, 0);
-    misc_io_set(SENSOR_POWER_IO, 1);
+    misc_sensor_power_on(0);
     adc_start();
     button_start();
     pwm_config();
@@ -900,6 +959,6 @@ void misc_close(void)
     if(g_misc.isInit ){
         button_stop();
         adc_stop();
-        misc_io_set(SENSOR_POWER_IO, 0);
+        misc_sensor_power_off();
     }
 }

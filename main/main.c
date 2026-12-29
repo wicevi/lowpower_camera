@@ -38,6 +38,9 @@
 #include "push.h"
 #include "cat1.h"
 #include "net_module.h"
+#include "board_hw.h"
+#include "rtc_pcf8563.h"
+#include "ota.h"
 #include "morse.h"
 #include "utils.h"
 #include "storage.h"
@@ -146,6 +149,11 @@ static void print_system_info(void)
     printf("  AP Name: %s\n", ap_name);
     printf("  SN: %s\n", (device.sn[0] && strcmp(device.sn, "undefined") != 0) ? device.sn : "N/A");
     printf("  Hardware Version: %s\n", device.hardVersion);
+    printf("  Detected Board HW: %s (reason=%s, ext_rtc=%s, rtc_online=%s)\n",
+           board_hw_version_str(),
+           board_hw_detect_reason_str(),
+           board_has_ext_rtc() ? "yes" : "no",
+           board_rtc_online() ? "yes" : "no");
     printf("  Firmware Version: %s\n", device.softVersion);
     printf("  Camera Backend: %s\n", device.camera);
     printf("  Network Module: %s\n", device.netmod[0] ? device.netmod : "N/A");
@@ -213,7 +221,9 @@ static void print_system_info(void)
  */
 static modeSel_e handle_power_on_reset(void)
 {
-    comp_init();
+    if (!board_has_ext_rtc() || !board_rtc_online()) {
+        comp_init();
+    }
     system_set_temporary_mode(MODE_UNDEFINED);
     netModule_check();
     return MODE_SCHEDULE;
@@ -269,6 +279,9 @@ static modeSel_e handle_deep_sleep_wakeup(snapType_e *snapType)
 
     switch (type) {
         case WAKEUP_TIMER:
+            if (board_has_ext_rtc() && board_rtc_online() && !rtc_is_synced_this_boot()) {
+                rtc_sync_to_system();
+            }
             if (!sleep_is_will_wakeup_time_reached()) {
                 ESP_LOGI(TAG, "Wake up from timer, but the time is not reached, sleep again");
                 return MODE_SLEEP;
@@ -355,6 +368,7 @@ static void common_init(void)
     debug_open();
     morse_dpp_cli_init();
     cfg_init();
+    board_hw_init();
     sleep_open();
 }
 
@@ -460,6 +474,12 @@ static esp_err_t init_queues_and_services(QueueHandle_t *xQueueMqtt, QueueHandle
         return ESP_ERR_INVALID_ARG;
     }
 
+    // Sync system time from external PCF8563T RTC (hw-v2.0) before misc_open()
+    // with keep_power_on=true so misc_open() and camera_open() reuse the settled GPIO42 rail.
+    if (board_has_ext_rtc() && board_rtc_online() && !rtc_is_synced_this_boot()) {
+        rtc_sync_to_system_ex(true);
+    }
+
     // Initialize hardware and network module
     misc_open((uint8_t*)&main_mode);
     netModule_init(main_mode);
@@ -503,6 +523,7 @@ void app_main(void)
     // Handle sleep mode early exit
     if (main_mode == MODE_SLEEP) {
         ESP_LOGI(TAG, "sleep mode");
+        ota_confirm_running_app();
         sleep_start();
         return;
     }
@@ -514,6 +535,9 @@ void app_main(void)
         ESP_LOGE(TAG, "Failed to initialize queues and services: %s", esp_err_to_name(ret));
         goto cleanup;
     }
+
+    // Boot and core services initialized cleanly; confirm OTA image if pending verify
+    ota_confirm_running_app();
 
     // Handle different operational modes
     // main_mode = MODE_CONFIG; //TODO: for test

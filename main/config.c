@@ -1536,3 +1536,17 @@ esp_err_t cfg_set_webhook_attr(webhookAttr_t *webhook)
     mutex_unlock();
     return ESP_OK;
 }
+
+esp_err_t cfg_set_device_hardver(const char *hardver)
+{
+    if (!hardver || hardver[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    mutex_lock();
+    esp_err_t err = set_str(g_factoryHandle, KEY_DEVICE_HVER, hardver);
+    if (err == ESP_OK) {
+        err = commit_cfg(g_factoryHandle);
+    }
+    mutex_unlock();
+    return err;
+}

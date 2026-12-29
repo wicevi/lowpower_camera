@@ -28,6 +28,8 @@
 #include "push.h"
 #include "pir.h"
 #include "net_module.h"
+#include "board_hw.h"
+#include "rtc_pcf8563.h"
 #include "session_log.h"
 
 #define TAG "-->SLEEP"  // Logging tag
@@ -641,59 +643,131 @@ void sleep_start(void)
     time(&now);
     misc_show_time("now sleep at", now);
 
-    /* Ensure all LEDs are off before entering deep sleep. */
+    /* Ensure all LEDs and camera (incl. shared I2C1 SCCB) are closed before RTC alarm / deep sleep. */
     misc_led_off();
     misc_flash_led_close();
+    camera_close();
     
     // Calculate and set timer wakeup
     
     int wakeup_time_sec = 0;
-    int calculate_sec;
 
     if (sleep_has_wakeup_todo()) {
         wakeup_time_sec = 1;
     } else {
         wakeup_time_sec = calc_wakeup_time_seconds(true);
     }
-    calculate_sec = calculate_compensation(wakeup_time_sec);
-    wakeup_time_sec -= calculate_sec;
-    if (wakeup_time_sec > 0) {
-        esp_sleep_enable_timer_wakeup(wakeup_time_sec * uS_TO_S_FACTOR);
-        g_willWakeupTime = now + wakeup_time_sec + calculate_sec;
-        misc_show_time("wake will at", g_willWakeupTime);
-        ESP_LOGI(TAG, "Enabling TIMER wakeup on %ds", wakeup_time_sec);
+
+    uint8_t trigger_mode = TRIGGER_MODE_DISABLED;
+    if (capture.bAlarmInCap == true) {
+        cfg_get_trigger_mode(&trigger_mode);
     }
 
-    // Configure button wakeup
-    ESP_LOGI(TAG, "Enabling EXT0 wakeup on pin GPIO%d", BTN_WAKEUP_PIN);
-    rtc_gpio_pullup_en(BTN_WAKEUP_PIN);
-    rtc_gpio_pulldown_dis(BTN_WAKEUP_PIN);
-    esp_sleep_enable_ext0_wakeup(BTN_WAKEUP_PIN, BTN_WAKEUP_LEVEL);
+    if (board_has_ext_rtc()) {
+        /* hw-v2.0 path: PCF8563T external RTC alarm (or internal timer fallback when offline) */
+        if (wakeup_time_sec > 0) {
+            bool rtc_alarm_ok = false;
+            if (board_rtc_online()) {
+                time_t actual_wakeup_time = 0;
+                esp_err_t rtc_ret = rtc_set_alarm((uint32_t)wakeup_time_sec, &actual_wakeup_time);
+                if (rtc_ret == ESP_OK) {
+                    g_willWakeupTime = actual_wakeup_time;
+                    rtc_alarm_ok = true;
+                    ESP_LOGI(TAG, "Using PCF8563T RTC alarm (minute-precision)");
+                } else {
+                    ESP_LOGW(TAG, "RTC alarm failed (%s), falling back to internal timer", esp_err_to_name(rtc_ret));
+                }
+            } else {
+                ESP_LOGW(TAG, "hw-v2.0 external RTC offline, falling back to internal timer wakeup");
+            }
 
-    // Get trigger mode from configuration (only if trigger capture is enabled)
-    uint8_t trigger_mode = TRIGGER_MODE_DISABLED;
-    if(capture.bAlarmInCap == true){
-        cfg_get_trigger_mode(&trigger_mode);
-        
-        if(trigger_mode == TRIGGER_MODE_PIR){
-            // PIR trigger mode
-            esp_sleep_enable_ext1_wakeup(BIT64(PIR_WAKEUP_PIN), PIR_IN_ACTIVE);
-            esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-            rtc_gpio_pullup_dis(PIR_WAKEUP_PIN);
-            rtc_gpio_pulldown_en(PIR_WAKEUP_PIN);
-            ESP_LOGI(TAG, "Enabling PIR wakeup on pin GPIO%d", PIR_WAKEUP_PIN);
-        } else if(trigger_mode == TRIGGER_MODE_ALARM){
-            // Alarm input trigger mode
-            rtc_gpio_pullup_en(ALARMIN_WAKEUP_PIN);
-            rtc_gpio_pulldown_dis(ALARMIN_WAKEUP_PIN);
-            esp_sleep_enable_ext1_wakeup(BIT64(ALARMIN_WAKEUP_PIN), ALARMIN_WAKEUP_LEVEL);
-            ESP_LOGI(TAG, "Enabling ALARM wakeup on pin GPIO%d", ALARMIN_WAKEUP_PIN);
+            if (!rtc_alarm_ok) {
+                int calculate_sec = calculate_compensation(wakeup_time_sec);
+                int timer_sec = wakeup_time_sec - calculate_sec;
+                if (timer_sec < 1) {
+                    timer_sec = 1;
+                }
+                g_willWakeupTime = now + wakeup_time_sec;
+                esp_sleep_enable_timer_wakeup((uint64_t)timer_sec * uS_TO_S_FACTOR);
+                ESP_LOGI(TAG, "Enabling internal TIMER wakeup on %ds (comp=%ds)", timer_sec, calculate_sec);
+            }
+            misc_show_time("wake will at", g_willWakeupTime);
+        }
+
+        uint64_t ext1_mask = 0;
+        int rtc_int_pin = board_hw_rtc_int_io();
+        if (board_rtc_online() && rtc_int_pin >= 0) {
+            ESP_LOGI(TAG, "Configured RTC INT pin (GPIO%d) for EXT1 wakeup", rtc_int_pin);
+            rtc_gpio_pullup_en(rtc_int_pin);
+            rtc_gpio_pulldown_dis(rtc_int_pin);
+            ext1_mask |= BIT64(rtc_int_pin);
+        }
+
+        ESP_LOGI(TAG, "Configured BTN pin (GPIO%d) for EXT1 wakeup", BTN_WAKEUP_PIN);
+        rtc_gpio_pullup_en(BTN_WAKEUP_PIN);
+        rtc_gpio_pulldown_dis(BTN_WAKEUP_PIN);
+        ext1_mask |= BIT64(BTN_WAKEUP_PIN);
+
+        if (capture.bAlarmInCap == true) {
+            if (trigger_mode == TRIGGER_MODE_PIR) {
+                esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+                rtc_gpio_pullup_dis(PIR_WAKEUP_PIN);
+                rtc_gpio_pulldown_en(PIR_WAKEUP_PIN);
+                esp_sleep_enable_ext0_wakeup(PIR_WAKEUP_PIN, PIR_WAKEUP_LEVEL);
+                ESP_LOGI(TAG, "Configured PIR INT pin (GPIO%d) for EXT0 wakeup", PIR_WAKEUP_PIN);
+            } else if (trigger_mode == TRIGGER_MODE_ALARM) {
+                rtc_gpio_pullup_en(ALARMIN_WAKEUP_PIN);
+                rtc_gpio_pulldown_dis(ALARMIN_WAKEUP_PIN);
+                ext1_mask |= BIT64(ALARMIN_WAKEUP_PIN);
+                ESP_LOGI(TAG, "Configured ALARM INT pin (GPIO%d) for EXT1 wakeup", ALARMIN_WAKEUP_PIN);
+            } else {
+                ESP_LOGI(TAG, "Trigger mode disabled or invalid, no trigger wakeup configured");
+            }
         } else {
-            // TRIGGER_MODE_DISABLED or invalid - no wakeup configured
-            ESP_LOGI(TAG, "Trigger mode disabled or invalid, no external wakeup configured");
+            ESP_LOGI(TAG, "Trigger capture disabled, no trigger wakeup configured");
+        }
+
+        if (ext1_mask != 0) {
+            ESP_LOGI(TAG, "Enabling EXT1 wakeup on mask 0x%016llx (ANY_LOW)", (unsigned long long)ext1_mask);
+            esp_sleep_enable_ext1_wakeup(ext1_mask, ESP_EXT1_WAKEUP_ANY_LOW);
         }
     } else {
-        ESP_LOGI(TAG, "Trigger capture disabled, no external wakeup configured");
+        /* hw-v1.2 path: internal timer + drift compensation, EXT0=BTN, EXT1=PIR/ALARMIN */
+        if (wakeup_time_sec > 0) {
+            int calculate_sec = calculate_compensation(wakeup_time_sec);
+            int timer_sec = wakeup_time_sec - calculate_sec;
+            if (timer_sec < 1) {
+                timer_sec = 1;
+            }
+            esp_sleep_enable_timer_wakeup((uint64_t)timer_sec * uS_TO_S_FACTOR);
+            g_willWakeupTime = now + wakeup_time_sec;
+            misc_show_time("wake will at", g_willWakeupTime);
+            ESP_LOGI(TAG, "Enabling TIMER wakeup on %ds", timer_sec);
+        }
+
+        ESP_LOGI(TAG, "Enabling EXT0 wakeup on pin GPIO%d", BTN_WAKEUP_PIN);
+        rtc_gpio_pullup_en(BTN_WAKEUP_PIN);
+        rtc_gpio_pulldown_dis(BTN_WAKEUP_PIN);
+        esp_sleep_enable_ext0_wakeup(BTN_WAKEUP_PIN, BTN_WAKEUP_LEVEL);
+
+        if (capture.bAlarmInCap == true) {
+            if (trigger_mode == TRIGGER_MODE_PIR) {
+                esp_sleep_enable_ext1_wakeup(BIT64(PIR_WAKEUP_PIN), PIR_IN_ACTIVE);
+                esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+                rtc_gpio_pullup_dis(PIR_WAKEUP_PIN);
+                rtc_gpio_pulldown_en(PIR_WAKEUP_PIN);
+                ESP_LOGI(TAG, "Enabling PIR wakeup on pin GPIO%d", PIR_WAKEUP_PIN);
+            } else if (trigger_mode == TRIGGER_MODE_ALARM) {
+                rtc_gpio_pullup_en(ALARMIN_WAKEUP_PIN);
+                rtc_gpio_pulldown_dis(ALARMIN_WAKEUP_PIN);
+                esp_sleep_enable_ext1_wakeup(BIT64(ALARMIN_WAKEUP_PIN), ALARMIN_WAKEUP_LEVEL);
+                ESP_LOGI(TAG, "Enabling ALARM wakeup on pin GPIO%d", ALARMIN_WAKEUP_PIN);
+            } else {
+                ESP_LOGI(TAG, "Trigger mode disabled or invalid, no external wakeup configured");
+            }
+        } else {
+            ESP_LOGI(TAG, "Trigger capture disabled, no external wakeup configured");
+        }
     }
 
     push_stop();
@@ -717,12 +791,43 @@ wakeupType_e sleep_wakeup_case()
 {
     switch (esp_sleep_get_wakeup_cause()) {
         case ESP_SLEEP_WAKEUP_EXT0: {
-            ESP_LOGI(TAG, "Wake up button");
+            if (board_has_ext_rtc()) {
+                ESP_LOGI(TAG, "Wake up from PIR (EXT0)");
+                return WAKEUP_PIR;
+            }
+            ESP_LOGI(TAG, "Wake up button (EXT0)");
             return WAKEUP_BUTTON;
         }
         case ESP_SLEEP_WAKEUP_EXT1: {
             uint64_t wakeup_pin_mask = esp_sleep_get_ext1_wakeup_status();
-            ESP_LOGI(TAG, "Alarm in Wake up from GPIO %d", __builtin_ffsll(wakeup_pin_mask) - 1);
+            if (!board_has_ext_rtc()) {
+                ESP_LOGI(TAG, "Alarm in Wake up from GPIO %d", __builtin_ffsll(wakeup_pin_mask) - 1);
+                return WAKEUP_ALARMIN;
+            }
+
+            if (wakeup_pin_mask == 0) {
+                ESP_LOGW(TAG, "Wake up from EXT1 but mask is 0 (GPIO detection failed)");
+            } else {
+                ESP_LOGI(TAG, "Wake up from EXT1 GPIO %d (mask: 0x%llx)",
+                         __builtin_ffsll(wakeup_pin_mask) - 1,
+                         (unsigned long long)wakeup_pin_mask);
+            }
+
+            int rtc_int_pin = board_hw_rtc_int_io();
+            if (rtc_int_pin >= 0 && (wakeup_pin_mask & BIT64(rtc_int_pin))) {
+                ESP_LOGI(TAG, "Wake up from RTC INT pin (GPIO%d)", rtc_int_pin);
+                rtc_clear_alarm_and_sync();
+                return WAKEUP_TIMER;
+            } else if (wakeup_pin_mask & BIT64(BTN_WAKEUP_PIN)) {
+                ESP_LOGI(TAG, "Wake up from button");
+                return WAKEUP_BUTTON;
+            } else if (wakeup_pin_mask & BIT64(ALARMIN_WAKEUP_PIN)) {
+                ESP_LOGI(TAG, "Wake up from ALARM_IN");
+                return WAKEUP_ALARMIN;
+            } else {
+                ESP_LOGW(TAG, "Wake up from EXT1 with unexpected mask 0x%llx",
+                         (unsigned long long)wakeup_pin_mask);
+            }
             return WAKEUP_ALARMIN;
         }
         case ESP_SLEEP_WAKEUP_TIMER: {
@@ -973,10 +1078,20 @@ uint32_t sleep_is_alramin_goto_restart()
 /**
  * Get will wakeup time
  * @return true if the time is reached, false otherwise
+ *
+ * Note: For PCF8563T minute-precision alarms on hw-v2.0, allow a +-60s tolerance
+ * to prevent unnecessary re-sleep cycles due to minute rounding or sync differences.
  */
 bool sleep_is_will_wakeup_time_reached(void)
 {
-    return g_willWakeupTime <= time(NULL);
+    time_t now = time(NULL);
+    if (board_has_ext_rtc() && board_rtc_online()) {
+        time_t diff = g_willWakeupTime - now;
+        if (diff <= 60 && diff >= -60) {
+            return true;
+        }
+    }
+    return g_willWakeupTime <= now;
 }
 
 /**

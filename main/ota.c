@@ -206,3 +206,22 @@ esp_err_t ota_update(void *data, size_t size)
     }
     return ESP_OK;
 }
+
+void ota_confirm_running_app(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (!running) {
+        return;
+    }
+
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    esp_err_t err = esp_ota_get_state_partition(running, &ota_state);
+    if (err == ESP_OK && ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+        err = esp_ota_mark_app_valid_cancel_rollback();
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "OTA image confirmed valid (rollback cancelled)");
+        } else {
+            ESP_LOGE(TAG, "esp_ota_mark_app_valid_cancel_rollback failed: %s", esp_err_to_name(err));
+        }
+    }
+}

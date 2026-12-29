@@ -3,24 +3,15 @@
 
 /* Header for miscellaneous hardware control functions */
 #include "esp_console.h"
+#include "board_hw.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Status LED control pins and states */
-#define STATUS_LED_IO       (42)
-#define STATUS_LED_ON       (0)
-#define STATUS_LED_OFF      (1)
-
-/* Flash LED control pins and states */ 
-#define FLASH_LED_IO        (47)
-#define FLASH_LED_ON        (1)
-#define FLASH_LED_OFF       (0)
-
 /* Light sensor control pins and parameters */
 #define LIGHT_DET_IO        (1)
-#define LIGHT_POWER_IO      (3)//(3)
+#define LIGHT_POWER_IO      ((uint8_t)board_hw_light_power_io())
 #define LIGHT_POWER_ON      (1)
 #define LIGHT_POWER_OFF     (0)
 #define LIGHT_MIN_SENS      (0)    /* Minimum light sensor value */
@@ -28,14 +19,14 @@ extern "C" {
 
 /* Battery monitoring pins and parameters */
 #define BATTERY_DET_IO      (14)
-#define BATTERY_POWER_IO    (3)//(46)
+#define BATTERY_POWER_IO    ((uint8_t)board_hw_battery_power_io())
 #define BATTERY_POWER_ON    (1)
 #define BATTERY_POWER_OFF   (0)
 #define BATTERY_MIN_VOLTAGE (1800)  /* Minimum battery voltage in mV */
 #define BATTERY_MAX_VOLTAGE (3000)  /* Maximum battery voltage in mV */
 
 /* TF (TransFlash) card power control */
-#define TF_POWER_IO         (42)
+#define TF_POWER_IO         ((uint8_t)board_hw_tf_power_io())
 #define TF_POWER_ON         (1)
 #define TF_POWER_OFF        (0)
 
@@ -53,13 +44,13 @@ extern "C" {
 #define TYPEC_INSERT        (1)  /* Type-C inserted */
 #define TYPEC_REMOVE        (0)  /* Type-C removed */
 
-/* Camera power control */
-#define CAMERA_POWER_IO (3)
-#define CAMERA_POWER_ON  (1)
-#define CAMERA_POWER_OFF (0)
+/* Camera power control (runtime via board_hw: GPIO3 on v1.2, GPIO42 on v2.0) */
+#define CAMERA_POWER_IO     ((uint8_t)board_hw_camera_power_io())
+#define CAMERA_POWER_ON     (1)
+#define CAMERA_POWER_OFF    (0)
 
-/* Sensor power and PWM control */
-#define SENSOR_POWER_IO (3)
+/* Sensor power and PWM control (runtime via board_hw: GPIO3 on v1.2, GPIO42 on v2.0) */
+#define SENSOR_POWER_IO     ((uint8_t)board_hw_sensor_power_io())
 #define PWM_IO          (47)      /* PWM output pin */
 #define PWM_FREQ        (20000)   /* PWM frequency in Hz */
 #define PWM_MIN_DUTY    (10)      /* Minimum PWM duty cycle */
@@ -75,6 +66,10 @@ void misc_io_set(uint8_t io, bool value);
 bool misc_io_get(uint8_t io);
 /* Configure GPIO pin direction and pull */
 void misc_io_cfg(uint8_t io, bool input, bool pulldown);
+/* Centralized sensor/camera/light/battery power rail control (GPIO3 on v1.2, GPIO42 on v2.0) */
+void misc_sensor_power_on(uint32_t min_settle_ms);
+void misc_sensor_power_off(void);
+bool misc_sensor_power_is_on(void);
 /* Turn on flash LED */
 void misc_flash_led_open();
 /* Turn off flash LED */

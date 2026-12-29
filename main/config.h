@@ -359,6 +359,7 @@ esp_err_t cfg_get_pir_attr(pirAttr_t *pir);
 esp_err_t cfg_set_pir_attr(pirAttr_t *pir);
 esp_err_t cfg_get_webhook_attr(webhookAttr_t *webhook);
 esp_err_t cfg_set_webhook_attr(webhookAttr_t *webhook);
+esp_err_t cfg_set_device_hardver(const char *hardver);
 
 #ifdef __cplusplus
 }
