@@ -30,6 +30,7 @@
 #include "net_module.h"
 #include "board_hw.h"
 #include "rtc_pcf8563.h"
+#include "ct_prov_app.h"
 #include "session_log.h"
 
 #define TAG "-->SLEEP"  // Logging tag
@@ -770,6 +771,7 @@ void sleep_start(void)
         }
     }
 
+    ct_prov_app_stop();
     push_stop();
     wifi_close();
     cat1_close();

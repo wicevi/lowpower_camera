@@ -41,11 +41,14 @@
 #include "board_hw.h"
 #include "rtc_pcf8563.h"
 #include "ota.h"
+#if CONFIG_CT_NET_HALOW
 #include "morse.h"
+#include "morse_dpp_cli.h"
+#endif
 #include "utils.h"
 #include "storage.h"
 #include "session_log.h"
-#include "morse_dpp_cli.h"
+#include "ct_prov_app.h"
 
 #define TAG "-->MAIN"
 
@@ -366,7 +369,9 @@ static void common_init(void)
     srand(esp_random());
 
     debug_open();
+    #if CONFIG_CT_NET_HALOW
     morse_dpp_cli_init();
+    #endif
     cfg_init();
     board_hw_init();
     sleep_open();
@@ -426,6 +431,15 @@ static void handle_config_mode(snapType_e snapType, QueueHandle_t xQueueMqtt)
     http_open();
     sleep_reset_wakeup_todo();
     netModule_open(main_mode);
+    esp_err_t prov_err = ct_prov_app_start();
+    if (prov_err != ESP_OK) {
+        ESP_LOGW(TAG, "CT-Prov server unavailable: %s; softAP remains active",
+                 esp_err_to_name(prov_err));
+    }
+    /* Reset config-mode idle counters once both softAP and CT-Prov are live
+     * so startup overhead (e.g. HaLow init) never eats into the idle window. */
+    wifi_clear_timeout();
+    http_clear_timeout();
     camera_open(NULL, xQueueMqtt);
     if (snapType == SNAP_BUTTON) {
         camera_snapshot(snapType, 1);
@@ -434,6 +448,7 @@ static void handle_config_mode(snapType_e snapType, QueueHandle_t xQueueMqtt)
     sleep_set_event_bits(SLEEP_DPP_DONE_BIT);
     sleep_wait_event_bits(SLEEP_SNAPSHOT_STOP_BIT | SLEEP_STORAGE_UPLOAD_STOP_BIT | SLEEP_DPP_DONE_BIT |
                           SLEEP_NO_OPERATION_TIMEOUT_BIT | SLEEP_NO_DEBUG_BIT, true);
+    ct_prov_app_stop();
 }
 
 /**
