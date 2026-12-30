@@ -95,6 +95,16 @@ int board_hw_rtc_sda_io(void);
 int board_hw_rtc_scl_io(void);
 i2c_port_t board_hw_rtc_i2c_port(void);
 
+/**
+ * @brief Acquire / release the shared I2C1 + sensor-power-rail mutex.
+ *
+ * Serializes camera SCCB init/deinit/set_image and PCF8563T RTC transactions
+ * on hw-v2.0 (where both share I2C1 GPIO4/GPIO5 and 3V3_DOVDD GPIO42).
+ * Initialized single-threaded in board_hw_init().
+ */
+void board_i2c1_lock(void);
+void board_i2c1_unlock(void);
+
 #ifdef __cplusplus
 }
 #endif

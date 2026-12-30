@@ -37,6 +37,8 @@ typedef struct mdStorage {
     QueueHandle_t in;
     QueueHandle_t out;
     SemaphoreHandle_t mutex;
+    SemaphoreHandle_t stateMutex;
+    bool uploadActive;
 } mdStorage_t;
 
 static mdStorage_t g_mdStorage;
@@ -315,11 +317,28 @@ static void upload(mdStorage_t *self)
 
     ESP_LOGI(TAG, "upload Start");
     while (true) {
-        sleep_set_event_bits(SLEEP_STORAGE_UPLOAD_STOP_BIT); // if no remaining images to upload in flash, will enter sleep
+        xSemaphoreTake(self->stateMutex, portMAX_DELAY);
+        self->uploadActive = false;
+        if ((xEventGroupGetBits(self->eventGroup) & STORAGE_UPLOAD_START_BIT) == 0) {
+            sleep_set_event_bits(SLEEP_STORAGE_UPLOAD_STOP_BIT);
+        }
+        xSemaphoreGive(self->stateMutex);
+
         xEventGroupWaitBits(self->eventGroup, STORAGE_UPLOAD_START_BIT, true, true, portMAX_DELAY);
+        xSemaphoreTake(self->stateMutex, portMAX_DELAY);
+        if (xEventGroupGetBits(self->eventGroup) & STORAGE_UPLOAD_STOP_BIT) {
+            xSemaphoreGive(self->stateMutex);
+            continue;
+        }
+        self->uploadActive = true;
         sleep_clear_event_bits(SLEEP_STORAGE_UPLOAD_STOP_BIT);
+        xSemaphoreGive(self->stateMutex);
         struct dirent *entry;
         DIR *dir = opendir(STORAGE_ROOT);
+        if (!dir) {
+            ESP_LOGE(TAG, "opendir(%s) failed", STORAGE_ROOT);
+            continue;
+        }
         while ((entry = readdir(dir)) != NULL) {
             if (sscanf(entry->d_name, "%c%llu.jpg", &type, &pts) != 2) {
                 // ESP_LOGW(TAG, "invalid file %s", entry->d_name);
@@ -384,16 +403,33 @@ static esp_console_cmd_t g_cmd[] = {
 
 void storage_upload_start()
 {
+    if (!g_mdStorage.eventGroup || !g_mdStorage.stateMutex) {
+        return;
+    }
     ESP_LOGI(TAG, "storage_upload_start");
+    xSemaphoreTake(g_mdStorage.stateMutex, portMAX_DELAY);
+    sleep_clear_event_bits(SLEEP_STORAGE_UPLOAD_STOP_BIT);
     xEventGroupClearBits(g_mdStorage.eventGroup, STORAGE_UPLOAD_STOP_BIT);
     xEventGroupSetBits(g_mdStorage.eventGroup, STORAGE_UPLOAD_START_BIT);
+    xSemaphoreGive(g_mdStorage.stateMutex);
 }
 
 void storage_upload_stop()
 {
+    if (!g_mdStorage.eventGroup || !g_mdStorage.stateMutex) {
+        return;
+    }
     ESP_LOGI(TAG, "storage_upload_stop");
+    xSemaphoreTake(g_mdStorage.stateMutex, portMAX_DELAY);
     xEventGroupClearBits(g_mdStorage.eventGroup, STORAGE_UPLOAD_START_BIT);
     xEventGroupSetBits(g_mdStorage.eventGroup, STORAGE_UPLOAD_STOP_BIT);
+    /* If upload() was idle (not yet awake for the start bit we just cleared),
+     * restore SLEEP_STORAGE_UPLOAD_STOP_BIT so sleep_wait_event_bits() cannot
+     * hang for 30 minutes. */
+    if (!g_mdStorage.uploadActive) {
+        sleep_set_event_bits(SLEEP_STORAGE_UPLOAD_STOP_BIT);
+    }
+    xSemaphoreGive(g_mdStorage.stateMutex);
 }
 
 void storage_format()
@@ -424,6 +460,7 @@ void storage_open(QueueHandle_t in, QueueHandle_t out)
     g_mdStorage.out = out;
     g_mdStorage.eventGroup = xEventGroupCreate();
     g_mdStorage.mutex = xSemaphoreCreateMutex();
+    g_mdStorage.stateMutex = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore((TaskFunction_t)record, "record", 3584, &g_mdStorage, 4, NULL, 0);
     xTaskCreatePinnedToCore((TaskFunction_t)upload, "upload", 3584, &g_mdStorage, 4, NULL, 1);
     debug_cmd_add(g_cmd, sizeof(g_cmd) / sizeof(esp_console_cmd_t));

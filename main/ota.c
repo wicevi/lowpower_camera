@@ -209,6 +209,11 @@ esp_err_t ota_update(void *data, size_t size)
 
 void ota_confirm_running_app(void)
 {
+    if (system_psram_selftest_failed()) {
+        ESP_LOGE(TAG, "Refusing to confirm OTA image: cold-boot PSRAM self-test FAILED");
+        return;
+    }
+
     const esp_partition_t *running = esp_ota_get_running_partition();
     if (!running) {
         return;

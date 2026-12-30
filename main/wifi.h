@@ -29,10 +29,23 @@ typedef struct wifiList {
 } wifiList_t;
 
 /**
- * Initialize WiFi with specified mode
+ * Initialize WiFi with specified mode (blocking STA wait in STA-only mode)
  * @param mode WiFi mode (WIFI_MODE_APSTA, WIFI_MODE_AP, WIFI_MODE_STA)
  */
 void wifi_open(wifi_mode_t mode);
+
+/**
+ * Initialize WiFi and start STA association asynchronously without blocking
+ * on IP acquisition. Pair with wifi_wait_open() when ready to ensure link up.
+ * @param mode WiFi mode (typically WIFI_MODE_STA for snapshot pipeline)
+ */
+void wifi_open_async(wifi_mode_t mode);
+
+/**
+ * Wait for an asynchronous STA connection initiated by wifi_open_async() to
+ * finish (returns immediately if STA already obtained an IP).
+ */
+void wifi_wait_open(void);
 
 /**
  * Deinitialize WiFi
@@ -80,12 +93,6 @@ void wifi_put_list(wifiList_t *list);
  * @return true if connected, false otherwise
  */
 bool wifi_sta_is_connected();
-
-/**
- * Block until STA has IP (or timeout).
- * @return ESP_OK if connected, ESP_ERR_TIMEOUT otherwise
- */
-esp_err_t wifi_wait_sta_connected(uint32_t timeout_ms);
 
 /**
  * Get device MAC address

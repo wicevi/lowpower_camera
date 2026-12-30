@@ -86,10 +86,10 @@ static void push_task(void *arg)
                 esp_err_t res = ESP_FAIL;
                 if (get_push_mode() == 1) {
                     // Webhook mode
-                    char *json_str = push_build_json_payload(node);
+                    size_t json_len = 0;
+                    char *json_str = push_build_json_payload(node, &json_len);
                     if (json_str != NULL) {
-                        res = (webhook_publish(json_str) == 0) ? ESP_OK : ESP_FAIL;
-                        cJSON_free(json_str);
+                        res = (webhook_publish_len(json_str, json_len) == 0) ? ESP_OK : ESP_FAIL;
                     }
                 } else if (is_mqtt_enabled()) {
                     // MQTT mode
@@ -172,7 +172,7 @@ void push_start(void)
     }
 }
 
-void push_stop(void)
+void push_stop_ex(bool drain_tx)
 {
     if (!g_isRunning) return;
 
@@ -186,9 +186,15 @@ void push_stop(void)
         ESP_LOGI(TAG, "stopping MQTT mode");
     }
     /* Always stop any running MQTT client in case push:mode or mqtt:enable
-     * changed before push_restart(). */
-    mqtt_stop();
+     * changed before push_restart(). Skip TCP TX drain when called from
+     * link-loss event callbacks (sys_evt) so we never block the event loop. */
+    mqtt_stop_ex(drain_tx);
     push_exit();
+}
+
+void push_stop(void)
+{
+    push_stop_ex(false);
 }
 
 void push_close(void)

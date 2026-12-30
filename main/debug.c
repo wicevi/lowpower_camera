@@ -20,6 +20,7 @@
 #include "linenoise/linenoise.h"
 #include "esp_vfs_fat.h"
 #include "debug.h"
+#include "system.h"
 
 #define TAG "-->DEBUG"
 /* Prompt to be printed before each line.
@@ -46,7 +47,7 @@ static int do_restart_cmd(int argc, char **argv)
     (void)argc;
     (void)argv;
     ESP_LOGI(TAG, "software reset (boots into config mode)");
-    esp_restart();
+    system_restart();
     return ESP_OK; /* not reached */
 }
 

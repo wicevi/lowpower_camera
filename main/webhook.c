@@ -39,9 +39,21 @@ void webhook_stop(void)
 
 int8_t webhook_publish(const char *json_str)
 {
+    if (!json_str) {
+        return -1;
+    }
+    return webhook_publish_len(json_str, strlen(json_str));
+}
+
+int8_t webhook_publish_len(const char *json_str, size_t len)
+{
     webhookAttr_t webhook;
     cfg_get_webhook_attr(&webhook);
 
+    if (!json_str || len == 0) {
+        ESP_LOGE(TAG, "webhook payload is empty");
+        return -1;
+    }
     if (strlen(webhook.url) == 0) {
         ESP_LOGE(TAG, "webhook URL is empty");
         return -1;
@@ -51,6 +63,8 @@ int8_t webhook_publish(const char *json_str)
         .url = webhook.url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = WEBHOOK_TIMEOUT_MS,
+        .buffer_size = 2048,
+        .buffer_size_tx = 8192,
     };
     if (strncasecmp(webhook.url, "https", 5) == 0) {
         config.crt_bundle_attach = esp_crt_bundle_attach;
@@ -81,7 +95,7 @@ int8_t webhook_publish(const char *json_str)
         }
     }
 
-    esp_http_client_set_post_field(client, json_str, strlen(json_str));
+    esp_http_client_set_post_field(client, json_str, (int)len);
 
     esp_err_t err = esp_http_client_perform(client);
     int8_t result = -1;

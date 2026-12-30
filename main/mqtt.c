@@ -11,9 +11,12 @@
 #include "esp_netif.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
+#include "lwip/tcpip.h"
+#include "lwip/priv/tcp_priv.h"
 #include "esp_tls_crypto.h"
 #include "esp_crt_bundle.h"
 #include "mqtt_client.h"
+#include "net_module.h"
 #include "storage.h"
 #include "config.h"
 #include "system.h"
@@ -132,15 +135,89 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     mqtt_event_handler_cb(event_data, handler_args);
 }
 
-char *push_build_json_payload(queueNode_t *node)
+static bool json_append_raw(char *buf, size_t cap, size_t *pos, const char *s, size_t n)
+{
+    if (*pos >= cap || n >= cap - *pos) {
+        return false;
+    }
+    memcpy(buf + *pos, s, n);
+    *pos += n;
+    return true;
+}
+
+static bool json_append_escaped(char *buf, size_t cap, size_t *pos, const char *s)
+{
+    if (!s) {
+        return true;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            char esc[2] = {'\\', (char)c};
+            if (!json_append_raw(buf, cap, pos, esc, 2)) return false;
+        } else if (c == '\b') {
+            if (!json_append_raw(buf, cap, pos, "\\b", 2)) return false;
+        } else if (c == '\f') {
+            if (!json_append_raw(buf, cap, pos, "\\f", 2)) return false;
+        } else if (c == '\n') {
+            if (!json_append_raw(buf, cap, pos, "\\n", 2)) return false;
+        } else if (c == '\r') {
+            if (!json_append_raw(buf, cap, pos, "\\r", 2)) return false;
+        } else if (c == '\t') {
+            if (!json_append_raw(buf, cap, pos, "\\t", 2)) return false;
+        } else if (c < 0x20) {
+            char uesc[7];
+            int n = snprintf(uesc, sizeof(uesc), "\\u%04x", (unsigned)c);
+            if (n != 6 || !json_append_raw(buf, cap, pos, uesc, 6)) return false;
+        } else {
+            if (*pos >= cap || cap - *pos < 2) return false;
+            buf[(*pos)++] = (char)c;
+        }
+    }
+    return true;
+}
+
+static bool json_append_kv_str(char *buf, size_t cap, size_t *pos, const char *key, const char *val, bool comma)
+{
+    if (comma && !json_append_raw(buf, cap, pos, ",", 1)) return false;
+    if (!json_append_raw(buf, cap, pos, "\"", 1)) return false;
+    if (!json_append_raw(buf, cap, pos, key, strlen(key))) return false;
+    if (!json_append_raw(buf, cap, pos, "\":\"", 3)) return false;
+    if (!json_append_escaped(buf, cap, pos, val)) return false;
+    return json_append_raw(buf, cap, pos, "\"", 1);
+}
+
+static bool json_append_kv_i64(char *buf, size_t cap, size_t *pos, const char *key, long long val, bool comma)
+{
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%s\"%s\":%lld", comma ? "," : "", key, val);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+    return json_append_raw(buf, cap, pos, tmp, (size_t)n);
+}
+
+static bool json_append_kv_u64(char *buf, size_t cap, size_t *pos, const char *key, unsigned long long val, bool comma)
+{
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%s\"%s\":%llu", comma ? "," : "", key, val);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+    return json_append_raw(buf, cap, pos, tmp, (size_t)n);
+}
+
+char *push_build_json_payload(queueNode_t *node, size_t *out_len)
 {
     esp_err_t res = ESP_OK;
-    size_t picSize;
+    size_t picSize = 0;
     deviceInfo_t device;
-    char *snapType = NULL;
+    const char *snapType = NULL;
     char time_str[32];
     char upload_time_str[32];
-    char header[] = "data:image/jpeg;base64,";
+    static const char header[] = "data:image/jpeg;base64,";
+    const size_t header_len = sizeof(header) - 1;
+
+    if (!node || !node->data || node->len == 0 || !g_MQ.sendBuf || g_MQ.sendBufSize < 1024) {
+        ESP_LOGE(TAG, "Invalid node or sendBuf for JSON payload");
+        return NULL;
+    }
 
     switch (node->type) {
         case SNAP_ALARMIN:
@@ -160,48 +237,140 @@ char *push_build_json_payload(queueNode_t *node)
             break;
     }
 
-    memcpy((char *)g_MQ.sendBuf, header, strlen(header));
-    size_t header_len = strlen(header);
-    size_t available_size = g_MQ.sendBufSize - header_len;
+    cfg_get_device_info(&device);
+    struct tm tm_cap;
+    struct tm tm_up;
+    time_t t = node->pts / 1000;
+    localtime_r(&t, &tm_cap);
+    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &tm_cap);
+    time_t upload_t = time(NULL);
+    localtime_r(&upload_t, &tm_up);
+    strftime(upload_time_str, sizeof(upload_time_str), "%Y-%m-%d %H:%M:%S", &tm_up);
 
-    size_t required_size = ((node->len + 2) / 3) * 4;
-    if (required_size > available_size) {
-        ESP_LOGE(TAG, "Buffer too small: required=%zu, available=%zu", required_size, available_size);
+    size_t expected_b64_len = ((node->len + 2) / 3) * 4;
+    char *buf = (char *)g_MQ.sendBuf;
+    const size_t cap = g_MQ.sendBufSize;
+    size_t pos = 0;
+
+    bool ok = true;
+    ok = ok && json_append_raw(buf, cap, &pos, "{", 1);
+    ok = ok && json_append_kv_u64(buf, cap, &pos, "ts", (unsigned long long)node->pts, false);
+    ok = ok && json_append_raw(buf, cap, &pos, ",\"values\":{", 11);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "devName", device.name, false);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "devMac", device.mac, true);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "devSn", device.sn, true);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "hwVersion", device.hardVersion, true);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "fwVersion", device.softVersion, true);
+    ok = ok && json_append_kv_i64(buf, cap, &pos, "battery", (long long)misc_get_battery_voltage_rate(), true);
+    ok = ok && json_append_kv_i64(buf, cap, &pos, "batteryVoltage", (long long)misc_get_battery_voltage(), true);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "snapType", snapType, true);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "localtime", time_str, true);
+    ok = ok && json_append_kv_str(buf, cap, &pos, "uploadtime", upload_time_str, true);
+    ok = ok && json_append_kv_u64(buf, cap, &pos, "imageSize", (unsigned long long)(expected_b64_len + header_len), true);
+    ok = ok && json_append_raw(buf, cap, &pos, ",\"image\":\"", 10);
+    ok = ok && json_append_raw(buf, cap, &pos, header, header_len);
+    if (!ok) {
+        ESP_LOGE(TAG, "JSON header overflow (pos=%zu, cap=%zu)", pos, cap);
         return NULL;
     }
 
-    res = esp_crypto_base64_encode(g_MQ.sendBuf + header_len, available_size, &picSize, node->data, node->len);
+    /* Need room for base64 output + closing "\"}}" + NUL */
+    if (pos + expected_b64_len + 4 > cap) {
+        ESP_LOGE(TAG, "Buffer too small: required=%zu, available=%zu",
+                 expected_b64_len + 4, cap - pos);
+        return NULL;
+    }
+
+    res = esp_crypto_base64_encode((unsigned char *)(buf + pos), cap - pos - 3, &picSize, node->data, node->len);
     if (res < 0) {
         ESP_LOGE(TAG, "base64_encode failed");
         return NULL;
     }
+    pos += picSize;
 
-    cfg_get_device_info(&device);
-    time_t t = node->pts / 1000;
-    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", localtime(&t));
-    time_t upload_t = time(NULL);
-    strftime(upload_time_str, sizeof(upload_time_str), "%Y-%m-%d %H:%M:%S", localtime(&upload_t));
+    if (!json_append_raw(buf, cap, &pos, "\"}}", 3)) {
+        ESP_LOGE(TAG, "JSON footer overflow");
+        return NULL;
+    }
+    buf[pos] = '\0';
 
-    cJSON *json = cJSON_CreateObject();
-    cJSON *subJson = cJSON_CreateObject();
-    cJSON_AddStringToObject(subJson, "devName", device.name);
-    cJSON_AddStringToObject(subJson, "devMac", device.mac);
-    cJSON_AddStringToObject(subJson, "devSn", device.sn);
-    cJSON_AddStringToObject(subJson, "hwVersion", device.hardVersion);
-    cJSON_AddStringToObject(subJson, "fwVersion", device.softVersion);
-    cJSON_AddNumberToObject(subJson, "battery", misc_get_battery_voltage_rate());
-    cJSON_AddNumberToObject(subJson, "batteryVoltage", misc_get_battery_voltage());
-    cJSON_AddStringToObject(subJson, "snapType", snapType);
-    cJSON_AddStringToObject(subJson, "localtime", time_str);
-    cJSON_AddStringToObject(subJson, "uploadtime", upload_time_str);
-    cJSON_AddNumberToObject(subJson, "imageSize", picSize + strlen(header));
-    cJSON_AddStringToObject(subJson, "image", (char *)g_MQ.sendBuf);
-    cJSON_AddNumberToObject(json, "ts", node->pts);
-    cJSON_AddItemToObject(json, "values", subJson);
+    if (out_len) {
+        *out_len = pos;
+    }
+    return buf;
+}
 
-    char *str = cJSON_PrintUnformatted(json);
-    cJSON_Delete(json);
-    return str;
+typedef struct {
+    uint16_t remote_port;
+    bool found_pcb;
+    bool has_pending;
+    SemaphoreHandle_t done;
+} mqtt_tcp_drain_ctx_t;
+
+static void mqtt_tcp_check_pending_cb(void *arg)
+{
+    mqtt_tcp_drain_ctx_t *ctx = (mqtt_tcp_drain_ctx_t *)arg;
+    ctx->found_pcb = false;
+    ctx->has_pending = false;
+    for (struct tcp_pcb *pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
+        if (pcb->remote_port == ctx->remote_port && pcb->state == ESTABLISHED) {
+            ctx->found_pcb = true;
+            if (pcb->unsent != NULL || pcb->unacked != NULL) {
+                ctx->has_pending = true;
+                break;
+            }
+        }
+    }
+    xSemaphoreGive(ctx->done);
+}
+
+/* Wait until lwIP's unsent and unacked queues for the MQTT broker TCP connection
+ * are completely empty (all bytes transmitted and TCP-ACKed by the remote broker),
+ * preventing sleep_start() -> wifi_close() from truncating up to 32 KB of buffered
+ * QoS 0 tail data.
+ *
+ * Lifetime safety: whenever tcpip_callback() returns ERR_OK, we ALWAYS wait with
+ * portMAX_DELAY for the callback to signal `done` before returning or reusing `ctx`,
+ * eliminating any stack use-after-free on `ctx` / `sem_buf`. */
+static bool mqtt_wait_tcp_tx_drain(uint16_t remote_port, uint32_t timeout_ms)
+{
+    if (remote_port == 0) {
+        return true;
+    }
+    StaticSemaphore_t sem_buf;
+    SemaphoreHandle_t done = xSemaphoreCreateBinaryStatic(&sem_buf);
+    mqtt_tcp_drain_ctx_t ctx = {
+        .remote_port = remote_port,
+        .found_pcb = false,
+        .has_pending = true,
+        .done = done,
+    };
+
+    int64_t deadline_us = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+    while (esp_timer_get_time() < deadline_us) {
+        if (!g_MQ.isConnected) {
+            return false;
+        }
+        ctx.found_pcb = false;
+        ctx.has_pending = true;
+        if (tcpip_callback(mqtt_tcp_check_pending_cb, &ctx) == ERR_OK) {
+            /* Blocking take guarantees tcpip_thread has finished touching `ctx`
+             * before this stack frame can unwind. */
+            xSemaphoreTake(done, portMAX_DELAY);
+            if (!ctx.found_pcb) {
+                ESP_LOGW(TAG, "TCP PCB on port %u not in ESTABLISHED state; drain failed",
+                         (unsigned)remote_port);
+                return false;
+            }
+            if (!ctx.has_pending) {
+                return true;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    ESP_LOGW(TAG, "TCP TX drain timed out after %lu ms on port %u",
+             (unsigned long)timeout_ms, (unsigned)remote_port);
+    return false;
 }
 
 esp_err_t mqtt_publish_node(queueNode_t *node)
@@ -226,23 +395,27 @@ esp_err_t mqtt_publish_node(queueNode_t *node)
         ESP_LOGW(TAG, "MQTT topic empty; using default topic: %s", mqtt.topic);
     }
 
-    char *json_str = push_build_json_payload(node);
+    size_t json_len = 0;
+    char *json_str = push_build_json_payload(node, &json_len);
     if (json_str == NULL) {
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Publishing to topic: %s, qos: %d", mqtt.topic, mqtt.qos);
-    int res = esp_mqtt_client_publish(g_MQ.client, mqtt.topic, json_str, 0, mqtt.qos, 0);
-    if (mqtt.qos == 0) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-    cJSON_free(json_str);
+    ESP_LOGI(TAG, "Publishing to topic: %s, qos: %d, len: %zu", mqtt.topic, mqtt.qos, json_len);
+    int res = esp_mqtt_client_publish(g_MQ.client, mqtt.topic, json_str, (int)json_len, mqtt.qos, 0);
 
     if (res < 0) {
         return ESP_FAIL;
     }
 
     if (mqtt.qos == 0) {
+        /* Ensure the entire TCP send buffer (up to 32 KB) is transmitted and
+         * TCP-ACKed by the broker before returning PUSH SUCCESS / entering sleep. */
+        uint32_t drain_timeout_ms = (netModule_is_cat1() || netModule_is_mmwifi()) ? 10000 : 5000;
+        if (!mqtt_wait_tcp_tx_drain((uint16_t)g_MQ.mqtt.port, drain_timeout_ms)) {
+            ESP_LOGW(TAG, "QoS 0 TCP TX drain incomplete; treating publish as failed");
+            return ESP_FAIL;
+        }
         return ESP_OK;
     }
 
@@ -277,6 +450,10 @@ static void mqtt_esp_config(mdMqtt_t *m)
      * so event dispatch, cJSON onboarding callbacks, NVS writes, and mbedtls
      * all run with comfortable stack headroom. */
     c->task.stack_size = 6 * 1024;
+    /* Use 16 KB TX buffer on Wi-Fi (allocated in PSRAM) to eliminate 1 KB
+     * fragmentation on 100-300 KB image payloads; keep conservative 4 KB on
+     * narrowband CAT1/HaLow links to avoid head-of-line bufferbloat. */
+    c->buffer.out_size = (netModule_is_cat1() || netModule_is_mmwifi()) ? (4 * 1024) : (16 * 1024);
     c->network.disable_auto_reconnect = true;
     if (strlen(m->mqtt.password)) {
         c->credentials.authentication.password = m->mqtt.password;
@@ -327,10 +504,13 @@ static int8_t mqtt_esp_start(mdMqtt_t *m)
     return esp_mqtt_client_start(m->client);
 }
 
-static int8_t mqtt_esp_stop(mdMqtt_t *m)
+static int8_t mqtt_esp_stop(mdMqtt_t *m, bool drain_tx)
 {
     if (!m->client) {
         return -1;
+    }
+    if (drain_tx && m->isConnected) {
+        (void)mqtt_wait_tcp_tx_drain((uint16_t)m->mqtt.port, 2000);
     }
     esp_mqtt_client_disconnect(m->client);
     esp_mqtt_client_stop(m->client);
@@ -605,7 +785,7 @@ void mqtt_start(void)
     xSemaphoreGive(g_MQ.mutex);
 }
 
-void mqtt_stop(void)
+void mqtt_stop_ex(bool drain_tx)
 {
     if (s_restart_timer) {
         esp_timer_stop(s_restart_timer);
@@ -615,16 +795,21 @@ void mqtt_stop(void)
         xSemaphoreGive(g_MQ.mutex);
         return;
     }
-    mqtt_esp_stop(&g_MQ);
+    mqtt_esp_stop(&g_MQ, drain_tx);
     xSemaphoreGive(g_MQ.mutex);
     ESP_LOGI(TAG, "esp_mqtt_client_stop");
+}
+
+void mqtt_stop(void)
+{
+    mqtt_stop_ex(false);
 }
 
 void mqtt_restart(void)
 {
     xSemaphoreTake(g_MQ.mutex, portMAX_DELAY);
     if (g_MQ.client) {
-        mqtt_esp_stop(&g_MQ);
+        mqtt_esp_stop(&g_MQ, false);
     }
     uint8_t enable = 1;
     cfg_get_u8(KEY_MQTT_ENABLE, &enable, 1);
@@ -647,7 +832,7 @@ void mqtt_close(void)
     }
     xSemaphoreTake(g_MQ.mutex, portMAX_DELAY);
     if (g_MQ.client) {
-        mqtt_esp_stop(&g_MQ);
+        mqtt_esp_stop(&g_MQ, false);
     }
     xSemaphoreGive(g_MQ.mutex);
     if (g_MQ.sendBuf) {

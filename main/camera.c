@@ -424,8 +424,13 @@ static esp_err_t init_camera(mdCamera_t *handle)
 esp_err_t camera_open(QueueHandle_t in, QueueHandle_t out)
 {
     struct mdCamera *handle = &g_mdCamera;
+    /* Serialize sensor power rail + SCCB I2C1 init against hw-v2.0 PCF8563T RTC. */
+    board_i2c1_lock();
     misc_sensor_power_on(20);
-    if (ESP_OK != init_camera(handle)) {
+    esp_err_t init_err = init_camera(handle);
+    if (init_err != ESP_OK) {
+        misc_sensor_power_off();
+        board_i2c1_unlock();
         sleep_set_event_bits(SLEEP_SNAPSHOT_STOP_BIT); // if no subsequent snapshot tasks, will enter sleep;
         return ESP_FAIL;
     }
@@ -434,6 +439,7 @@ esp_err_t camera_open(QueueHandle_t in, QueueHandle_t out)
     handle->out = out;
     handle->eventGroup = xEventGroupCreate();
     handle->bInit = true;
+    board_i2c1_unlock();
     // wait for sensor stable with configurable delay
     capAttr_t capAttr;
     cfg_get_cap_attr(&capAttr);
@@ -454,7 +460,9 @@ esp_err_t camera_open(QueueHandle_t in, QueueHandle_t out)
 esp_err_t camera_close()
 {
     mdCamera_t *h = &g_mdCamera;
+    board_i2c1_lock();
     if (!h->bInit) {
+        board_i2c1_unlock();
         return ESP_FAIL;
     }
     h->bInit = false;
@@ -462,6 +470,7 @@ esp_err_t camera_close()
         h->vt->deinit();
     }
     misc_sensor_power_off();
+    board_i2c1_unlock();
     return ESP_OK;
 }
 
@@ -603,10 +612,10 @@ esp_err_t camera_snapshot(snapType_e type, uint8_t count)
             }
             camera_fb_return(frame);
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
         if (count == 0) {
             break;
         }
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
     if (count > 0) {
         ESP_LOGE(TAG, "snapshot fail, count=%d", count);
@@ -629,7 +638,13 @@ esp_err_t camera_snapshot(snapType_e type, uint8_t count)
 esp_err_t camera_set_image(imgAttr_t *image)
 {
     mdCamera_t *h = &g_mdCamera;
-    return (h->vt && h->vt->set_image) ? h->vt->set_image(image) : ESP_OK;
+    esp_err_t ret = ESP_OK;
+    board_i2c1_lock();
+    if (h->bInit && h->vt && h->vt->set_image) {
+        ret = h->vt->set_image(image);
+    }
+    board_i2c1_unlock();
+    return ret;
 }
 
 bool camera_is_snapshot_fail()

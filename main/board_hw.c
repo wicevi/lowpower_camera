@@ -24,6 +24,7 @@
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_log.h"
@@ -300,8 +301,39 @@ const char *board_hw_detect_reason_str(void)
     }
 }
 
+static StaticSemaphore_t s_i2c1_mutex_buf;
+static SemaphoreHandle_t s_i2c1_mutex = NULL;
+static portMUX_TYPE s_i2c1_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void board_i2c1_mutex_ensure(void)
+{
+    if (s_i2c1_mutex == NULL) {
+        portENTER_CRITICAL(&s_i2c1_init_mux);
+        if (s_i2c1_mutex == NULL) {
+            s_i2c1_mutex = xSemaphoreCreateMutexStatic(&s_i2c1_mutex_buf);
+        }
+        portEXIT_CRITICAL(&s_i2c1_init_mux);
+    }
+}
+
+void board_i2c1_lock(void)
+{
+    board_i2c1_mutex_ensure();
+    if (s_i2c1_mutex != NULL) {
+        xSemaphoreTake(s_i2c1_mutex, portMAX_DELAY);
+    }
+}
+
+void board_i2c1_unlock(void)
+{
+    if (s_i2c1_mutex != NULL) {
+        xSemaphoreGive(s_i2c1_mutex);
+    }
+}
+
 void board_hw_init(void)
 {
+    board_i2c1_mutex_ensure();
     esp_reset_reason_t rst = esp_reset_reason();
 
     /* Layer 1: Deep-sleep RTC memory cache hit (0ms, zero NVS/I2C/GPIO42) */

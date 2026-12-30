@@ -126,7 +126,6 @@ void netModule_check(void)
     set_netmod(&device, g_NetModule.mode);
     g_NetModule.check_flag = 1;
 
-    ota_confirm_running_app();
     esp_sleep_enable_timer_wakeup(100000ULL);
     session_log_close_for_sleep();
     esp_deep_sleep_start();
@@ -196,6 +195,57 @@ void netModule_open(modeSel_e mode)
         if(mode == MODE_CONFIG){
             wifi_open(WIFI_MODE_APSTA);
         }else{
+            wifi_open(WIFI_MODE_STA);
+        }
+    }
+    add_ping_cmd();
+    register_wifi_iperf();
+}
+
+void netModule_open_async(modeSel_e mode)
+{
+    if (g_NetModule.mode == NET_NONE) {
+        ESP_LOGE(TAG, "Invalid mode.");
+        netModule_check();
+        return;
+    }
+
+    /* Only 2.4G Wi-Fi pipelines bring-up in parallel with camera warmup.
+     * CAT1 (high 1.5-2A LTE attach surge) and HaLow keep safe serialized
+     * bring-up in netModule_wait_open() after camera & fill LED power off. */
+    if (g_NetModule.mode == NET_WIFI) {
+        if (mode == MODE_CONFIG) {
+            wifi_open(WIFI_MODE_APSTA);
+        } else {
+            wifi_open_async(WIFI_MODE_STA);
+        }
+    }
+}
+
+void netModule_wait_open(modeSel_e mode)
+{
+    if (g_NetModule.mode == NET_NONE) {
+        return;
+    }
+
+    if (g_NetModule.mode == NET_CAT1) {
+        if (mode == MODE_CONFIG) {
+            wifi_open(WIFI_MODE_AP);
+        }
+        cat1_init(mode);
+        cat1_open();
+        if (mode != MODE_CONFIG) {
+            cat1_wait_open();
+        }
+    } else if (g_NetModule.mode == NET_WIFI) {
+        if (mode != MODE_CONFIG) {
+            wifi_wait_open();
+        }
+    } else {
+        /* NET_HALOW */
+        if (mode == MODE_CONFIG) {
+            wifi_open(WIFI_MODE_APSTA);
+        } else {
             wifi_open(WIFI_MODE_STA);
         }
     }

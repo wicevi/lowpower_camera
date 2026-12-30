@@ -11,6 +11,7 @@ extern "C" {
 void push_open(QueueHandle_t in, QueueHandle_t out);
 void push_start(void);
 void push_stop(void);
+void push_stop_ex(bool drain_tx);
 void push_ready(void);
 void push_exit(void);
 void push_close(void);

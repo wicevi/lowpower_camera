@@ -92,17 +92,36 @@ static void clear_timeout()
  * @param req HTTP request handle
  * @return Pointer to allocated content buffer, or NULL on failure
  */
+#define HTTP_MAX_JSON_BODY_SIZE (32 * 1024)
+
 static char *http_get_content_from_req(httpd_req_t *req)
 {
-    char *content = (char *)malloc(req->content_len);
-    int ret = httpd_req_recv(req, content, req->content_len);
-    if (ret <= 0) {
-        if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
-            httpd_resp_send_408(req);
-        }
-        free(content);
+    if (!req || req->content_len <= 0 || req->content_len > HTTP_MAX_JSON_BODY_SIZE) {
         return NULL;
     }
+    size_t total_len = (size_t)req->content_len;
+    char *content = (char *)malloc(total_len + 1);
+    if (!content) {
+        ESP_LOGE(TAG, "http_get_content_from_req: malloc(%zu) failed", total_len + 1);
+        return NULL;
+    }
+    size_t received = 0;
+    int timeouts = 0;
+    while (received < total_len) {
+        int ret = httpd_req_recv(req, content + received, total_len - received);
+        if (ret <= 0) {
+            if (ret == HTTPD_SOCK_ERR_TIMEOUT && timeouts++ < 3) {
+                continue;
+            }
+            if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+                httpd_resp_send_408(req);
+            }
+            free(content);
+            return NULL;
+        }
+        received += (size_t)ret;
+    }
+    content[total_len] = '\0';
     return content;
 }
 
@@ -266,6 +285,12 @@ esp_err_t set_cam_param_handle(httpd_req_t *req)
         cfg_get_image_attr(image);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(image);
+            http_free_content(content);
+            return ESP_OK;
+        }
         s2j_struct_get_basic_element(image, json, int, brightness);
         s2j_struct_get_basic_element(image, json, int, contrast);
         s2j_struct_get_basic_element(image, json, int, saturation);
@@ -334,6 +359,12 @@ esp_err_t set_light_param_handle(httpd_req_t *req)
         s2j_create_struct_obj(light, lightAttr_t);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(light);
+            http_free_content(content);
+            return ESP_OK;
+        }
         cfg_get_light_attr(light);
         s2j_struct_get_basic_element(light, json, int, lightMode);
         s2j_struct_get_basic_element(light, json, int, threshold);
@@ -414,6 +445,12 @@ esp_err_t set_cap_param_handle(httpd_req_t *req)
         s2j_create_struct_obj(capture, capAttr_t);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(capture);
+            http_free_content(content);
+            return ESP_OK;
+        }
         cfg_get_cap_attr(capture);
         s2j_struct_get_basic_element(capture, json, int, bScheCap);
         s2j_struct_get_basic_element(capture, json, int, bAlarmInCap);
@@ -582,6 +619,12 @@ esp_err_t set_upload_param_handle(httpd_req_t *req)
         s2j_create_struct_obj(upload, uploadAttr_t);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(upload);
+            http_free_content(content);
+            return ESP_OK;
+        }
         cfg_get_upload_attr(upload);
         s2j_struct_get_basic_element(upload, json, int, uploadMode);
         s2j_struct_get_basic_element(upload, json, int, retryCount);
@@ -704,6 +747,12 @@ esp_err_t set_wifi_param_handle(httpd_req_t *req)
         s2j_create_struct_obj(wifi, wifiAttr_t);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(wifi);
+            http_free_content(content);
+            return ESP_OK;
+        }
         cfg_get_wifi_attr(wifi);
         s2j_struct_get_basic_element(wifi, json, string, ssid);
         s2j_struct_get_basic_element(wifi, json, string, password);
@@ -799,6 +848,12 @@ esp_err_t set_dev_info_handle(httpd_req_t *req)
         cfg_get_device_info(device);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(device);
+            http_free_content(content);
+            return ESP_OK;
+        }
         s2j_struct_get_basic_element(device, json, string, name);
         s2j_struct_get_basic_element(device, json, string, mac);
         s2j_struct_get_basic_element(device, json, string, sn);
@@ -870,6 +925,12 @@ esp_err_t set_mqtt_param_handle(httpd_req_t *req)
         s2j_create_struct_obj(mqtt, mqttAttr_t);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(mqtt);
+            http_free_content(content);
+            return ESP_OK;
+        }
         cfg_get_mqtt_attr(mqtt);
         s2j_struct_get_basic_element(mqtt, json, string, host);
         s2j_struct_get_basic_element(mqtt, json, string, user);
@@ -935,6 +996,11 @@ esp_err_t set_cellular_param_handle(httpd_req_t *req)
     char *content = http_get_content_from_req(req);
     if (content) {
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            http_free_content(content);
+            return ESP_OK;
+        }
 
         s2j_create_struct_obj(param, cellularParamAttr_t);
         cfg_get_cellular_param_attr(param);
@@ -968,6 +1034,11 @@ esp_err_t send_cellular_command_handle(httpd_req_t *req)
     char *content = http_get_content_from_req(req);
     if (content) {
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            http_free_content(content);
+            return ESP_OK;
+        }
         s2j_create_struct_obj(param, cellularCommand_t);
         s2j_struct_get_basic_element(param, json, string, command);
 
@@ -1144,9 +1215,24 @@ esp_err_t set_dev_time_handle(httpd_req_t *req)
         s2j_create_struct_obj(time, timeAttr_t);
         /* deserialize data to Student structure object. */
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(time);
+            http_free_content(content);
+            return ESP_OK;
+        }
 
         s2j_struct_get_basic_element(time, json, string, tz);
-        s2j_struct_get_basic_element(time, json, int, ts);
+        cJSON *ts_item = cJSON_GetObjectItem(json, "ts");
+        if (!ts_item || !cJSON_IsNumber(ts_item) || ts_item->valuedouble < 946684800.0 || ts_item->valuedouble > 4102444800.0) {
+            ESP_LOGW(TAG, "setDevTime rejected invalid ts");
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(time);
+            s2j_delete_json_obj(json);
+            http_free_content(content);
+            return ESP_OK;
+        }
+        time->ts = (uint64_t)ts_item->valuedouble;
         if (system_set_time(time) != ESP_OK) {
             http_send_json_response(req, RES_FAIL);
         } else {
@@ -1270,6 +1356,11 @@ static esp_err_t set_dev_ntp_sync_handle(httpd_req_t *req)
     char *content = http_get_content_from_req(req);
     if (content) {
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            http_free_content(content);
+            return ESP_OK;
+        }
         s2j_create_struct_obj(ntp_sync, ntpSync_t);
         s2j_struct_get_basic_element(ntp_sync, json, int, enable);
         system_set_ntp_sync(ntp_sync);
@@ -1286,6 +1377,7 @@ static esp_err_t get_dev_ntp_sync_handle(httpd_req_t *req)
 {
     ESP_LOGI(TAG, "%s", req->uri);
     clear_timeout();
+    httpd_resp_set_type(req, "application/json");
     ntpSync_t ntp_sync;
     system_get_ntp_sync(&ntp_sync);
     s2j_create_json_obj(json_obj);
@@ -1671,6 +1763,12 @@ esp_err_t set_webhook_param_handle(httpd_req_t *req)
     if (content) {
         s2j_create_struct_obj(webhook, webhookAttr_t);
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            s2j_delete_struct_obj(webhook);
+            http_free_content(content);
+            return ESP_OK;
+        }
         cfg_get_webhook_attr(webhook);
         s2j_struct_get_basic_element(webhook, json, string, url);
         s2j_struct_get_basic_element(webhook, json, string, header);
@@ -1714,6 +1812,11 @@ esp_err_t set_push_mode_handle(httpd_req_t *req)
     char *content = http_get_content_from_req(req);
     if (content) {
         cJSON *json = cJSON_Parse(content);
+        if (!json) {
+            http_send_json_response(req, RES_FAIL);
+            http_free_content(content);
+            return ESP_OK;
+        }
         cJSON *mode_item = cJSON_GetObjectItem(json, "mode");
         if (mode_item && cJSON_IsNumber(mode_item)) {
             uint8_t mode = (uint8_t)mode_item->valueint;

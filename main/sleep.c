@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
@@ -32,6 +33,7 @@
 #include "rtc_pcf8563.h"
 #include "ct_prov_app.h"
 #include "session_log.h"
+#include "system.h"
 
 #define TAG "-->SLEEP"  // Logging tag
 
@@ -69,6 +71,7 @@ static RTC_DATA_ATTR time_t g_willWakeupTime = 0;       // Timestamp of will wak
 static RTC_DATA_ATTR TimeCompensator g_TimeCompensator = {0};
 
 static mdSleep_t g_sleep = {0};  // Global sleep state
+static atomic_bool s_sleep_started = false;
 
 /* Initialize compensation controller */
 void comp_init()
@@ -638,16 +641,37 @@ uint32_t calc_next_snapshot_time()
  */
 void sleep_start(void)
 {
+    if (atomic_exchange(&s_sleep_started, true)) {
+        ESP_LOGW(TAG, "sleep_start already in progress, suspending duplicate caller");
+        for (;;) {
+            vTaskDelay(portMAX_DELAY);
+        }
+    }
+    g_sleep.bSleeping = true;
+
+    /* Stop any in-flight async SNTP task before reading time(&now) and
+     * programming RTC alarms so settimeofday() cannot jump mid-sleep-setup
+     * and SNTP/lwIP cannot race with wifi_close() / session_log_close_for_sleep(). */
+    system_ntp_stop_and_wait(1500);
+
     time_t now;
     capAttr_t capture;
     cfg_get_cap_attr(&capture);
     time(&now);
     misc_show_time("now sleep at", now);
 
-    /* Ensure all LEDs and camera (incl. shared I2C1 SCCB) are closed before RTC alarm / deep sleep. */
+    /* Ensure all LEDs and camera (incl. shared I2C1 SCCB) are closed before RTC sync/alarm / deep sleep. */
     misc_led_off();
     misc_flash_led_close();
     camera_close();
+
+    /* Flush any NTP or manual time update to hw-v2.0 PCF8563T BEFORE selecting
+     * short-sleep internal timer vs RTC alarm, so <30s internal-timer wakeups
+     * never roll the clock back to pre-sync PCF8563T time. */
+    if (board_has_ext_rtc() && board_rtc_online() &&
+        (system_consume_rtc_sync_pending() || system_get_ntp_sync_flag() != 0)) {
+        (void)rtc_sync_from_system();
+    }
     
     // Calculate and set timer wakeup
     
@@ -665,19 +689,27 @@ void sleep_start(void)
     }
 
     if (board_has_ext_rtc()) {
-        /* hw-v2.0 path: PCF8563T external RTC alarm (or internal timer fallback when offline) */
+        /* hw-v2.0 path: PCF8563T external RTC alarm (>=30s) with internal
+         * safety-net backup timer, or direct internal timer for short sleeps (<30s)
+         * / offline RTC. */
         if (wakeup_time_sec > 0) {
             bool rtc_alarm_ok = false;
-            if (board_rtc_online()) {
+            if (board_rtc_online() && wakeup_time_sec >= 30) {
                 time_t actual_wakeup_time = 0;
                 esp_err_t rtc_ret = rtc_set_alarm((uint32_t)wakeup_time_sec, &actual_wakeup_time);
                 if (rtc_ret == ESP_OK) {
                     g_willWakeupTime = actual_wakeup_time;
                     rtc_alarm_ok = true;
-                    ESP_LOGI(TAG, "Using PCF8563T RTC alarm (minute-precision)");
+                    int64_t act_diff = (int64_t)(actual_wakeup_time - now);
+                    uint64_t backup_sec = (act_diff > 0 ? (uint64_t)act_diff : (uint64_t)wakeup_time_sec) + 65ULL;
+                    esp_sleep_enable_timer_wakeup(backup_sec * uS_TO_S_FACTOR);
+                    ESP_LOGI(TAG, "Using PCF8563T RTC alarm (minute-precision, backup timer=%llus)",
+                             (unsigned long long)backup_sec);
                 } else {
                     ESP_LOGW(TAG, "RTC alarm failed (%s), falling back to internal timer", esp_err_to_name(rtc_ret));
                 }
+            } else if (board_rtc_online()) {
+                ESP_LOGI(TAG, "Short sleep (%ds < 30s), using internal timer wakeup", wakeup_time_sec);
             } else {
                 ESP_LOGW(TAG, "hw-v2.0 external RTC offline, falling back to internal timer wakeup");
             }
@@ -772,7 +804,7 @@ void sleep_start(void)
     }
 
     ct_prov_app_stop();
-    push_stop();
+    push_stop_ex(true);
     wifi_close();
     cat1_close();
     
@@ -856,6 +888,7 @@ wakeupType_e sleep_wakeup_case()
 void sleep_open()
 {
     memset(&g_sleep, 0, sizeof(g_sleep));
+    atomic_store(&s_sleep_started, false);
     g_sleep.eventGroup = xEventGroupCreate();
 }
 
@@ -1102,5 +1135,5 @@ bool sleep_is_will_wakeup_time_reached(void)
  */
 bool sleep_is_entering_deep_sleep(void)
 {
-    return g_sleep.bSleeping;
+    return atomic_load(&s_sleep_started);
 }

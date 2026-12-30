@@ -60,6 +60,19 @@ void netModule_init(modeSel_e mode);
 void netModule_open(modeSel_e mode);
 
 /**
+ * Start network bring-up asynchronously so camera warmup can overlap with
+ * Wi-Fi/DHCP/TLS or CAT1 bring-up. Pair with netModule_wait_open().
+ * @param mode System operation mode
+ */
+void netModule_open_async(modeSel_e mode);
+
+/**
+ * Finish waiting for network bring-up initiated by netModule_open_async().
+ * @param mode System operation mode
+ */
+void netModule_wait_open(modeSel_e mode);
+
+/**
  * Check if network check flag is set
  * @return 1 if flag is set, 0 otherwise
  */

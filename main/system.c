@@ -1,30 +1,93 @@
 #include <sys/time.h>
 #include <time.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <stdatomic.h>
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_heap_caps.h"
+#include "esp_psram.h"
 #include "esp_timer.h"
 #include "esp_netif_sntp.h"
 #include "esp_heap_task_info.h"
+#include "esp32s3/rom/cache.h"
 #include "config.h"
 #include "system.h"
 #include "storage.h"
 #include "wifi.h"
 #include "net_module.h"
+#include "board_hw.h"
+#include "rtc_pcf8563.h"
+#include "camera.h"
 
 #define TAG "-->SYSTEM"  // Logging tag for system module
 
 #define NTP_SYNC_INTERVAL_SEC   (60 * 60 * 24)
-#define NTP_SYNC_RETRY_COUNT    5
-#define NTP_SYNC_RETRY_MS       2000
+#define NTP_SYNC_TIMEOUT_MS     10000
+#define NTP_SYNC_SLICE_MS       200
 #define NTP_VALID_EPOCH_MIN     1577836800  /* 2020-01-01 00:00:00 UTC */
+
+#define NTP_RUNNING_BIT         BIT(0)
+#define NTP_STOP_REQ_BIT        BIT(1)
+#define NTP_DONE_BIT            BIT(2)
 
 static int time_delta = 0;    //When synchronizing time, the error time between the system and the actual time, in seconds.
 static char ntp_sync_flag = 0;  //The flag indicating whether ntp is synchronized.
 static RTC_NOINIT_ATTR modeSel_e g_tmpMode = MODE_UNDEFINED;
 static RTC_DATA_ATTR time_t g_lastNtpSyncTime = 0;
+static RTC_DATA_ATTR int8_t g_psram_selftest_status = 0; /* 0=N/A, 1=PASS, -1=FAIL */
+static atomic_bool s_ntp_async_running = false;
+static atomic_bool s_rtc_sync_pending = false;
+static StaticEventGroup_t s_ntp_eg_buf;
+static EventGroupHandle_t s_ntp_eg = NULL;
+static portMUX_TYPE s_ntp_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void system_ntp_init(void)
+{
+    portENTER_CRITICAL(&s_ntp_mux);
+    if (s_ntp_eg == NULL) {
+        s_ntp_eg = xEventGroupCreateStatic(&s_ntp_eg_buf);
+    }
+    portEXIT_CRITICAL(&s_ntp_mux);
+}
+
+void system_mark_rtc_sync_pending(void)
+{
+    atomic_store(&s_rtc_sync_pending, true);
+}
+
+bool system_consume_rtc_sync_pending(void)
+{
+    return atomic_exchange(&s_rtc_sync_pending, false);
+}
+
+bool system_psram_selftest_failed(void)
+{
+    return g_psram_selftest_status < 0;
+}
+
+bool system_needs_ntp_sync(void)
+{
+    if (!system_is_ntp_sync_enable()) {
+        return false;
+    }
+    time_t now = time(NULL);
+    if (g_lastNtpSyncTime != 0 && now >= NTP_VALID_EPOCH_MIN &&
+        now >= g_lastNtpSyncTime &&
+        (now - g_lastNtpSyncTime) < NTP_SYNC_INTERVAL_SEC) {
+        return false;
+    }
+    return true;
+}
+
+static EventGroupHandle_t ntp_get_event_group(void)
+{
+    if (s_ntp_eg == NULL) {
+        system_ntp_init();
+    }
+    return s_ntp_eg;
+}
 /**
  * Get the current system mode
  * @return modeSel_e
@@ -47,12 +110,17 @@ esp_err_t system_ntp_time(bool force_sync)
     }
 
     if (!force_sync) {
-        time_t now = time(NULL);
-        if (g_lastNtpSyncTime != 0 && now >= NTP_VALID_EPOCH_MIN &&
-            (now - g_lastNtpSyncTime) < NTP_SYNC_INTERVAL_SEC) {
+        if (!system_needs_ntp_sync()) {
             ESP_LOGI(TAG, "NTP synchronization is already done today, skip synchronization");
             return ESP_OK;
         }
+    }
+
+    EventGroupHandle_t eg = ntp_get_event_group();
+    if (sleep_is_entering_deep_sleep() ||
+        (xEventGroupGetBits(eg) & NTP_STOP_REQ_BIT)) {
+        ESP_LOGI(TAG, "SNTP skipped: sleep/stop requested before init");
+        return ESP_FAIL;
     }
 
     ESP_LOGI(TAG, "Initializing SNTP");
@@ -64,29 +132,290 @@ esp_err_t system_ntp_time(bool force_sync)
         return ESP_FAIL;
     }
 
-    int retry = 0;
-    while (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(NTP_SYNC_RETRY_MS)) != ESP_OK &&
-           ++retry < NTP_SYNC_RETRY_COUNT) {
-        ESP_LOGI(TAG, "Waiting for system time to be set... (%d/%d)", retry, NTP_SYNC_RETRY_COUNT);
+    int elapsed_ms = 0;
+    bool synced = false;
+    bool aborted = false;
+    while (elapsed_ms < NTP_SYNC_TIMEOUT_MS) {
+        if (sleep_is_entering_deep_sleep() ||
+            (xEventGroupGetBits(eg) & NTP_STOP_REQ_BIT)) {
+            aborted = true;
+            break;
+        }
+        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(NTP_SYNC_SLICE_MS)) == ESP_OK) {
+            synced = true;
+            break;
+        }
+        elapsed_ms += NTP_SYNC_SLICE_MS;
+        if ((elapsed_ms % 2000) == 0 && elapsed_ms < NTP_SYNC_TIMEOUT_MS) {
+            ESP_LOGI(TAG, "Waiting for system time to be set... (%d/%d)",
+                     elapsed_ms / 2000, NTP_SYNC_TIMEOUT_MS / 2000);
+        }
     }
 
     esp_netif_sntp_deinit();
 
-    if (retry >= NTP_SYNC_RETRY_COUNT) {
+    if (aborted) {
+        ESP_LOGI(TAG, "SNTP aborted: entering deep sleep");
+        return ESP_FAIL;
+    }
+
+    if (!synced) {
         ESP_LOGE(TAG, "Failed to obtain time");
         return ESP_FAIL;
     }
 
     time_t now = time(NULL);
     struct tm timeinfo;
+    char time_buf[32];
     localtime_r(&now, &timeinfo);
-    ESP_LOGI(TAG, "The current time is: %s", asctime(&timeinfo));
+    strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+    ESP_LOGI(TAG, "The current time is: %s", time_buf);
 
-    /* Note: Don't sync to RTC immediately - camera may be using I2C bus.
-     * RTC will be synced before deep sleep when I2C bus is free. */
     g_lastNtpSyncTime = now;
     ntp_sync_flag = 1;
+    atomic_store(&s_rtc_sync_pending, true);
+    /* In non-snapshot modes (CONFIG/SCHEDULE/UPLOAD), immediately persist NTP time
+     * to external PCF8563T so a subsequent soft restart or power cycle keeps it.
+     * In MODE_SNAPSHOT, sleep_start() flushes s_rtc_sync_pending after camera_close(). */
+    if (main_mode != MODE_SNAPSHOT && board_has_ext_rtc() && board_rtc_online()) {
+        if (rtc_sync_from_system() == ESP_OK) {
+            atomic_store(&s_rtc_sync_pending, false);
+        }
+    }
     return ESP_OK;
+}
+
+static void ntp_async_task(void *arg)
+{
+    bool force_sync = (arg != NULL);
+    (void)system_ntp_time(force_sync);
+    EventGroupHandle_t eg = ntp_get_event_group();
+    xEventGroupClearBits(eg, NTP_RUNNING_BIT);
+    xEventGroupSetBits(eg, NTP_DONE_BIT);
+    atomic_store(&s_ntp_async_running, false);
+    vTaskDelete(NULL);
+}
+
+void system_ntp_time_async(bool force_sync)
+{
+    if (sleep_is_entering_deep_sleep()) {
+        return;
+    }
+    if (!force_sync && !system_is_ntp_sync_enable()) {
+        ESP_LOGI(TAG, "NTP synchronization is disabled, skip synchronization");
+        return;
+    }
+    if (!force_sync) {
+        if (!system_needs_ntp_sync()) {
+            ESP_LOGI(TAG, "NTP synchronization is already done today, skip synchronization");
+            return;
+        }
+    }
+    EventGroupHandle_t eg = ntp_get_event_group();
+    if (atomic_exchange(&s_ntp_async_running, true)) {
+        ESP_LOGI(TAG, "Async NTP sync already in progress");
+        return;
+    }
+    /* Prepare EventGroup BEFORE spawning task so any immediate waiter sees
+     * NTP_DONE_BIT cleared and NTP_RUNNING_BIT set atomically before return. */
+    xEventGroupClearBits(eg, NTP_STOP_REQ_BIT | NTP_DONE_BIT);
+    xEventGroupSetBits(eg, NTP_RUNNING_BIT);
+    BaseType_t ok = xTaskCreate(ntp_async_task, "ntp_sync", 4096,
+                                (void *)(uintptr_t)(force_sync ? 1 : 0), 3, NULL);
+    if (ok != pdPASS) {
+        xEventGroupClearBits(eg, NTP_RUNNING_BIT);
+        xEventGroupSetBits(eg, NTP_DONE_BIT);
+        atomic_store(&s_ntp_async_running, false);
+        ESP_LOGW(TAG, "Failed to spawn async NTP sync task");
+    }
+}
+
+void system_ntp_stop_and_wait(uint32_t timeout_ms)
+{
+    EventGroupHandle_t eg = ntp_get_event_group();
+    if (!atomic_load(&s_ntp_async_running) &&
+        (xEventGroupGetBits(eg) & NTP_RUNNING_BIT) == 0) {
+        return;
+    }
+    xEventGroupSetBits(eg, NTP_STOP_REQ_BIT);
+    EventBits_t bits = xEventGroupWaitBits(eg, NTP_DONE_BIT, pdFALSE, pdTRUE,
+                                           pdMS_TO_TICKS(timeout_ms));
+    if ((bits & NTP_DONE_BIT) == 0) {
+        ESP_LOGW(TAG, "Timed out waiting %lu ms for async NTP task to stop",
+                 (unsigned long)timeout_ms);
+    }
+}
+
+void system_ntp_wait_done(uint32_t timeout_ms)
+{
+    EventGroupHandle_t eg = ntp_get_event_group();
+    if (!atomic_load(&s_ntp_async_running) &&
+        (xEventGroupGetBits(eg) & NTP_RUNNING_BIT) == 0) {
+        return;
+    }
+    ESP_LOGI(TAG, "Waiting up to %lu ms for async NTP sync to complete",
+             (unsigned long)timeout_ms);
+    (void)xEventGroupWaitBits(eg, NTP_DONE_BIT, pdFALSE, pdTRUE,
+                              pdMS_TO_TICKS(timeout_ms));
+}
+
+/* Flush dirty D-Cache lines to physical Octal PSRAM and invalidate them so
+ * subsequent reads MUST come from the physical PSRAM silicon, not the 32 KB
+ * write-back D-Cache. Address and size are aligned to 64 B (covers both 32 B
+ * and 64 B ESP32-S3 cache line configurations). */
+static void psram_dcache_wb_inv(const void *ptr, size_t len)
+{
+    const uint32_t align = 64U;
+    uint32_t start = ((uint32_t)(uintptr_t)ptr) & ~(align - 1U);
+    uint32_t end = (((uint32_t)(uintptr_t)ptr) + (uint32_t)len + (align - 1U)) & ~(align - 1U);
+    uint32_t sz = end - start;
+    if (sz > 0U) {
+        Cache_WriteBack_Addr(start, sz);
+        Cache_Invalidate_Addr(start, sz);
+    }
+}
+
+esp_err_t system_psram_cold_boot_selftest(void)
+{
+    const size_t min_expected_bytes = 8 * 1024 * 1024;
+    const size_t bank_stride = 256 * 1024;
+    const size_t bank_window = 4 * 1024;
+    int64_t t0_us = esp_timer_get_time();
+
+    if (!esp_psram_is_initialized()) {
+        g_psram_selftest_status = -1;
+        ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAIL: PSRAM not initialized");
+        return ESP_FAIL;
+    }
+    size_t psram_size = esp_psram_get_size();
+    if (psram_size < min_expected_bytes) {
+        g_psram_selftest_status = -1;
+        ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAIL: size=%zu < %zu bytes",
+                 psram_size, min_expected_bytes);
+        return ESP_FAIL;
+    }
+
+    /* At cold boot (before camera/mqtt/wifi allocs), nearly the full 8 MB PSRAM
+     * is contiguous. Allocate a 64 B-aligned span so D-Cache WriteBack +
+     * Invalidate never touches neighboring heap metadata. */
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t span = (largest > 256 * 1024) ? (largest - 128 * 1024) : largest;
+    span &= ~(bank_stride - 1);
+    if (span < bank_stride) {
+        span = 256 * 1024;
+    }
+
+    uint8_t *raw_buf = (uint8_t *)heap_caps_aligned_alloc(64, span, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (raw_buf == NULL) {
+        g_psram_selftest_status = -1;
+        ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAIL: alloc %zu bytes failed", span);
+        return ESP_ERR_NO_MEM;
+    }
+
+    volatile uint32_t *words_base = (volatile uint32_t *)raw_buf;
+    size_t total_words = span / sizeof(uint32_t);
+    esp_err_t err = ESP_OK;
+
+    /* Phase 1: Power-of-two address-line aliasing check (covers A2..A22).
+     * Write all probes, force WriteBack + Invalidate through 32 KB D-Cache,
+     * then read back from physical Octal PSRAM. */
+    words_base[0] = 0x13579BDFUL;
+    for (size_t off = 1; off < total_words; off <<= 1) {
+        words_base[off] = (uint32_t)(0xA5000000UL | (uint32_t)off);
+    }
+    psram_dcache_wb_inv((const void *)&words_base[0], 64);
+    for (size_t off = 1; off < total_words; off <<= 1) {
+        psram_dcache_wb_inv((const void *)&words_base[off], 64);
+    }
+    if (words_base[0] != 0x13579BDFUL) {
+        ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAIL (addr alias at 0): got 0x%08lx",
+                 (unsigned long)words_base[0]);
+        err = ESP_FAIL;
+        goto done;
+    }
+    for (size_t off = 1; off < total_words; off <<= 1) {
+        uint32_t exp = (uint32_t)(0xA5000000UL | (uint32_t)off);
+        if (words_base[off] != exp) {
+            ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAIL (addr line word 0x%zx): exp 0x%08lx got 0x%08lx",
+                     off, (unsigned long)exp, (unsigned long)words_base[off]);
+            err = ESP_FAIL;
+            goto done;
+        }
+    }
+
+    /* Phase 2: Cross-bank multi-pass test (31 banks x 4 KB = 124 KB > 32 KB D-Cache).
+     * For every pass: write ALL banks first -> D-Cache WriteBack + Invalidate
+     * every bank window -> read back and verify ALL banks from physical PSRAM. */
+    size_t banks_tested = span / bank_stride;
+    size_t window_words = bank_window / sizeof(uint32_t);
+    const uint32_t patterns[2] = {0x55555555UL, 0xAAAAAAAAUL};
+    for (int p = 0; p < 2; p++) {
+        uint32_t pat = patterns[p];
+        for (size_t offset = 0; offset + bank_window <= span; offset += bank_stride) {
+            volatile uint32_t *blk = (volatile uint32_t *)(raw_buf + offset);
+            for (size_t i = 0; i < window_words; i++) {
+                blk[i] = pat;
+            }
+            psram_dcache_wb_inv(raw_buf + offset, bank_window);
+        }
+        for (size_t offset = 0; offset + bank_window <= span; offset += bank_stride) {
+            volatile uint32_t *blk = (volatile uint32_t *)(raw_buf + offset);
+            for (size_t i = 0; i < window_words; i++) {
+                if (blk[i] != pat) {
+                    ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAIL (0x%08lx) at offset 0x%zx+%zu",
+                             (unsigned long)pat, offset, i * 4);
+                    err = ESP_FAIL;
+                    goto done;
+                }
+            }
+        }
+    }
+
+    /* Pass 3: Cross-bank unique address-dependent pattern (detects bank aliasing) */
+    for (size_t offset = 0; offset + bank_window <= span; offset += bank_stride) {
+        volatile uint32_t *blk = (volatile uint32_t *)(raw_buf + offset);
+        for (size_t i = 0; i < window_words; i++) {
+            blk[i] = (uint32_t)((offset + i * 4) ^ 0xA5A55A5AUL);
+        }
+        psram_dcache_wb_inv(raw_buf + offset, bank_window);
+    }
+    for (size_t offset = 0; offset + bank_window <= span; offset += bank_stride) {
+        volatile uint32_t *blk = (volatile uint32_t *)(raw_buf + offset);
+        for (size_t i = 0; i < window_words; i++) {
+            uint32_t exp = (uint32_t)((offset + i * 4) ^ 0xA5A55A5AUL);
+            if (blk[i] != exp) {
+                ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAIL (addr) at offset 0x%zx+%zu",
+                         offset, i * 4);
+                err = ESP_FAIL;
+                goto done;
+            }
+        }
+    }
+
+done:
+    heap_caps_free(raw_buf);
+    int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000;
+    g_psram_selftest_status = (err == ESP_OK) ? 1 : -1;
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Cold-boot PSRAM self-test PASS (D-Cache WB+Inv): size=%zu MB, span=%u KB (%u banks x %u KB + A2..A22) in %lld ms",
+                 psram_size / (1024 * 1024),
+                 (unsigned)(span / 1024),
+                 (unsigned)banks_tested,
+                 (unsigned)(bank_window / 1024),
+                 (long long)elapsed_ms);
+    }
+    return err;
+}
+
+const char *system_get_psram_selftest_str(void)
+{
+    if (g_psram_selftest_status > 0) {
+        return "PASS";
+    }
+    if (g_psram_selftest_status < 0) {
+        return "FAIL";
+    }
+    return "N/A";
 }
 
 /**
@@ -128,9 +457,20 @@ esp_err_t system_set_time(timeAttr_t *tAttr)
     // Set system time
     struct timeval epoch = {t_of_day, 0};
     settimeofday(&epoch, NULL);
-    
+
+    /* Keep external PCF8563T (hw-v2.0) synchronized immediately so soft restart,
+     * power loss, or timezone changes never roll back manual/browser time. */
+    atomic_store(&s_rtc_sync_pending, true);
+    if (board_has_ext_rtc() && board_rtc_online()) {
+        if (rtc_sync_from_system() == ESP_OK) {
+            atomic_store(&s_rtc_sync_pending, false);
+        }
+    }
+
     // Log the new time
-    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", localtime(&t_of_day));
+    struct tm tm_now;
+    localtime_r(&t_of_day, &tm_now);
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_now);
     ESP_LOGI(TAG, "Sync clock to: %s", buf);
     return ESP_OK;
 }
@@ -190,6 +530,12 @@ void system_reset()
  */
 void system_restart()
 {
+    system_ntp_stop_and_wait(1000);
+    if (board_has_ext_rtc() && board_rtc_online() &&
+        (atomic_exchange(&s_rtc_sync_pending, false) || ntp_sync_flag != 0)) {
+        camera_close();
+        (void)rtc_sync_from_system();
+    }
     esp_restart();  // ESP32 system restart
 }
 

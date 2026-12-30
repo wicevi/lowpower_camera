@@ -21,9 +21,11 @@
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "sdkconfig.h"
 #include "board_hw.h"
 #include "misc.h"
+#include "system.h"
 #include "esp_err.h"
 
 /* Register map */
@@ -59,6 +61,16 @@ static bool g_pwr_was_on = false;
 static bool g_rtc_synced_this_boot = false;
 
 static const char *TAG = "-->RTC";
+
+static inline void rtc_lock(void)
+{
+    board_i2c1_lock();
+}
+
+static inline void rtc_unlock(void)
+{
+    board_i2c1_unlock();
+}
 
 /* BCD conversion helpers */
 static inline uint8_t bin2bcd(uint8_t val)
@@ -384,17 +396,20 @@ static esp_err_t install_i2c_driver(void)
         .master.clk_speed = PCF8563_I2C_FREQ_HZ,
     };
 
-    esp_err_t ret = i2c_param_config(i2c_port, &conf);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "I2C param config failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
-
-    ret = i2c_driver_install(i2c_port, conf.mode, 0, 0, 0);
+    esp_err_t ret = i2c_driver_install(i2c_port, conf.mode, 0, 0, 0);
     if (ret == ESP_OK) {
         g_i2c_owned = true;
-    } else if (ret == ESP_ERR_INVALID_STATE) {
-        /* Already installed (e.g. shared with camera SCCB) */
+        ret = i2c_param_config(i2c_port, &conf);
+        if (ret != ESP_OK) {
+            i2c_driver_delete(i2c_port);
+            g_i2c_owned = false;
+            ESP_LOGE(TAG, "I2C param config failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
+    } else if (ret == ESP_ERR_INVALID_STATE || ret == ESP_FAIL) {
+        /* ESP-IDF v5.1 returns ESP_FAIL when p_i2c_obj[port] is already installed
+         * (e.g. shared with camera SCCB). Reuse the active driver without
+         * clobbering bus config; i2c_master_cmd_begin() serializes access via cmd_mux. */
         g_i2c_owned = false;
     } else {
         ESP_LOGW(TAG, "I2C driver install failed: %s", esp_err_to_name(ret));
@@ -417,8 +432,11 @@ static time_t calculate_alarm_time(time_t rtc_now, uint32_t seconds_from_now)
         target -= target_tm.tm_sec;
     }
 
-    if (target <= rtc_now) {
-        ESP_LOGW(TAG, "Calculated alarm is in past, advancing by 1 minute");
+    /* Require at least 5s margin before the minute edge so I2C register writes
+     * and deep-sleep entry never cross the alarm minute and miss by 30 days. */
+    if (target < rtc_now + 5) {
+        ESP_LOGW(TAG, "Calculated alarm too close/past (%lds), advancing by 1 minute",
+                 (long)(target - rtc_now));
         target += 60;
     }
 
@@ -558,6 +576,17 @@ static esp_err_t pcf8563_get_time_ex(time_t *t, bool *vl_set)
         ESP_LOGW(TAG, "PCF8563T VL flag set (clock integrity not guaranteed)");
     }
 
+    if (!bcd_is_valid_range(data[0] & 0x7FU, 0U, 59U) ||
+        !bcd_is_valid_range(data[1] & 0x7FU, 0U, 59U) ||
+        !bcd_is_valid_range(data[2] & 0x3FU, 0U, 23U) ||
+        !bcd_is_valid_range(data[3] & 0x3FU, 1U, 31U) ||
+        !bcd_is_valid_range(data[5] & 0x1FU, 1U, 12U) ||
+        !bcd_is_valid_range(data[6], 0U, 99U)) {
+        ESP_LOGW(TAG, "PCF8563T invalid BCD time regs: %02X %02X %02X %02X %02X %02X %02X",
+                 data[0], data[1], data[2], data[3], data[4], data[5], data[6]);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
     struct tm tm_time = {0};
     tm_time.tm_sec = bcd2bin(data[0] & 0x7F);
     tm_time.tm_min = bcd2bin(data[1] & 0x7F);
@@ -573,15 +602,20 @@ static esp_err_t pcf8563_get_time_ex(time_t *t, bool *vl_set)
     return ESP_OK;
 }
 
-static esp_err_t pcf8563_get_time(time_t *t)
-{
-    return pcf8563_get_time_ex(t, NULL);
-}
-
 static esp_err_t pcf8563_set_time(time_t t)
 {
+    if (t < RTC_MIN_VALID_EPOCH) {
+        ESP_LOGW(TAG, "Refusing to write invalid epoch (%lld < 2000-01-01) to PCF8563T",
+                 (long long)t);
+        return ESP_ERR_INVALID_ARG;
+    }
+
     struct tm tm_time;
     localtime_r(&t, &tm_time);
+    if (tm_time.tm_year < 100 || tm_time.tm_year > 199) {
+        ESP_LOGW(TAG, "Refusing out-of-range year (%d) for PCF8563T", tm_time.tm_year + 1900);
+        return ESP_ERR_INVALID_ARG;
+    }
 
     uint8_t data[7];
     data[0] = bin2bcd((uint8_t)tm_time.tm_sec) & 0x7F;   /* VL=0 */
@@ -608,6 +642,7 @@ static esp_err_t pcf8563_sync_from_system_if_diff(time_t sys_time)
 {
     time_t rtc_time = 0;
     bool vl_set = false;
+    bool force_sync = system_consume_rtc_sync_pending() || (system_get_ntp_sync_flag() != 0);
     esp_err_t ret = pcf8563_get_time_ex(&rtc_time, &vl_set);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "RTC read failed: %s", esp_err_to_name(ret));
@@ -615,6 +650,10 @@ static esp_err_t pcf8563_sync_from_system_if_diff(time_t sys_time)
     }
     if (vl_set) {
         ESP_LOGW(TAG, "PCF8563T VL=1 detected before alarm, forcing RTC sync from system to clear VL");
+        return pcf8563_set_time(sys_time);
+    }
+    if (force_sync) {
+        ESP_LOGI(TAG, "Time updated this boot (NTP/manual), syncing exact time to PCF8563T");
         return pcf8563_set_time(sys_time);
     }
     if (sys_time - rtc_time > 10 || rtc_time - sys_time > 10) {
@@ -635,11 +674,17 @@ static esp_err_t pcf8563_sync_to_system_locked(void)
     g_rtc_synced_this_boot = true;
 
     time_t rtc_time = 0;
-    esp_err_t ret = pcf8563_get_time(&rtc_time);
+    bool vl_set = false;
+    esp_err_t ret = pcf8563_get_time_ex(&rtc_time, &vl_set);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "RTC read failed: %s", esp_err_to_name(ret));
         ESP_LOGW(TAG, "System will use default time until NTP sync");
         return ret;
+    }
+
+    if (vl_set) {
+        ESP_LOGW(TAG, "PCF8563T VL=1 (oscillator power loss), skipping settimeofday until NTP/Web sync");
+        return ESP_ERR_INVALID_STATE;
     }
 
     if (rtc_time < RTC_MIN_VALID_EPOCH) {
@@ -690,13 +735,16 @@ esp_err_t rtc_sync_to_system_ex(bool keep_power_on)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
+    rtc_lock();
     esp_err_t ret = pcf8563_init();
     if (ret != ESP_OK) {
+        rtc_unlock();
         return ret;
     }
 
     ret = pcf8563_sync_to_system_locked();
     pcf8563_deinit_ex(keep_power_on);
+    rtc_unlock();
     return ret;
 }
 
@@ -711,14 +759,17 @@ esp_err_t rtc_clear_alarm_and_sync(void)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
+    rtc_lock();
     esp_err_t ret = pcf8563_init();
     if (ret != ESP_OK) {
+        rtc_unlock();
         return ret;
     }
 
     pcf8563_clear_alarm_locked();
     ret = pcf8563_sync_to_system_locked();
     pcf8563_deinit_ex(false);
+    rtc_unlock();
     return ret;
 }
 
@@ -728,10 +779,12 @@ esp_err_t rtc_sync_from_system(void)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
+    rtc_lock();
     time_t sys_time = time(NULL);
 
     esp_err_t ret = pcf8563_init();
     if (ret != ESP_OK) {
+        rtc_unlock();
         return ret;
     }
 
@@ -744,6 +797,7 @@ esp_err_t rtc_sync_from_system(void)
                  tm_time.tm_hour, tm_time.tm_min, tm_time.tm_sec);
     }
     pcf8563_deinit();
+    rtc_unlock();
     return ret;
 }
 
@@ -757,8 +811,10 @@ esp_err_t rtc_set_alarm(uint32_t seconds_from_now, time_t *actual_wakeup_time)
         return ESP_ERR_INVALID_ARG;
     }
 
+    rtc_lock();
     esp_err_t ret = pcf8563_init();
     if (ret != ESP_OK) {
+        rtc_unlock();
         return ret;
     }
 
@@ -767,6 +823,7 @@ esp_err_t rtc_set_alarm(uint32_t seconds_from_now, time_t *actual_wakeup_time)
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Failed to sync from system: %s", esp_err_to_name(ret));
         pcf8563_deinit();
+        rtc_unlock();
         return ret;
     }
 
@@ -775,6 +832,7 @@ esp_err_t rtc_set_alarm(uint32_t seconds_from_now, time_t *actual_wakeup_time)
     if (program_alarm_registers(alarm_time) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to program alarm registers");
         pcf8563_deinit();
+        rtc_unlock();
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -791,6 +849,7 @@ esp_err_t rtc_set_alarm(uint32_t seconds_from_now, time_t *actual_wakeup_time)
              seconds_from_now, (long)actual_diff);
 
     pcf8563_deinit();
+    rtc_unlock();
     return ESP_OK;
 }
 
@@ -800,12 +859,12 @@ void rtc_clear_alarm(void)
         return;
     }
 
-    if (pcf8563_init() != ESP_OK) {
-        return;
+    rtc_lock();
+    if (pcf8563_init() == ESP_OK) {
+        pcf8563_clear_alarm_locked();
+        pcf8563_deinit();
     }
-
-    pcf8563_clear_alarm_locked();
-    pcf8563_deinit();
+    rtc_unlock();
 }
 
 uint64_t rtc_get_wakeup_mask(void)

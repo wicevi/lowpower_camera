@@ -1,6 +1,7 @@
 #ifndef __WEBHOOK_H__
 #define __WEBHOOK_H__
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -33,6 +34,14 @@ void webhook_stop(void);
  * @return 0 on success (HTTP 2xx), -1 on failure
  */
 int8_t webhook_publish(const char *json_str);
+
+/**
+ * Publish JSON payload with explicit byte length (avoids redundant strlen on large PSRAM buffers)
+ * @param json_str JSON string to send
+ * @param len      Exact payload byte length
+ * @return 0 on success (HTTP 2xx), -1 on failure
+ */
+int8_t webhook_publish_len(const char *json_str, size_t len);
 
 #ifdef __cplusplus
 }

@@ -102,9 +102,6 @@ static void on_ppp_changed(void *arg, esp_event_base_t event_base, int32_t event
         ESP_LOGI(TAG, "User interrupted event from netif:%p", netif);
     }
     if (event_id == NETIF_PPP_ERRORNONE) {
-        if(system_get_mode() != MODE_SCHEDULE){
-            system_ntp_time(false);
-        }
         push_start();
     }
 }
@@ -136,6 +133,11 @@ static void on_ip_event(void *arg, esp_event_base_t event_base, int32_t event_id
         esp_netif_get_dns_info(netif, 1, &dns_info2);
         ESP_LOGI(TAG, "Name Server2: " IPSTR, IP2STR(&dns_info2.ip.u_addr.ip4));
         ESP_LOGI(TAG, "~~~~~~~~~~~~~~");
+        /* Spawn async NTP BEFORE setting CAT1_STA_CONNECT_BIT so
+         * cat1_wait_open() -> system_ntp_wait_done() cannot miss it. */
+        if (system_get_mode() != MODE_SCHEDULE) {
+            system_ntp_time_async(false);
+        }
         xEventGroupSetBits(g_cat1.event_group, CAT1_STA_CONNECT_BIT);
 
         ESP_LOGI(TAG, "GOT ip event!!!");
@@ -159,7 +161,7 @@ static void on_ip_event(void *arg, esp_event_base_t event_base, int32_t event_id
         snprintf(g_cat1.status.ipv4Address, sizeof(g_cat1.status.ipv4Address), "%s", "0.0.0.0/0");
         snprintf(g_cat1.status.ipv4Gateway, sizeof(g_cat1.status.ipv4Gateway), "%s", "0.0.0.0");
         snprintf(g_cat1.status.ipv4Dns, sizeof(g_cat1.status.ipv4Dns), "%s", "0.0.0.0");
-        push_stop();
+        push_stop_ex(false);
     } else if (event_id == IP_EVENT_GOT_IP6) {
         ESP_LOGI(TAG, "GOT IPv6 event!");
 

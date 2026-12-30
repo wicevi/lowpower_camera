@@ -30,7 +30,6 @@
 #include "misc.h"
 #include "debug.h"
 #include "esp_sleep.h"
-#include "session_log.h"
 #include "pir.h"
 #include "http.h"
 #include "wifi.h"
@@ -138,6 +137,7 @@ typedef struct mdMisc {
     adc_cali_handle_t adc1_cali_handle; ///< ADC1 calibration handle
     adc_cali_handle_t adc2_cali_handle; ///< ADC2 calibration handle
     bool reset_flag;                ///< Flag indicating reset requested
+    volatile bool sleep_req_flag;   ///< Flag indicating sleep requested from button callback
 } mdMisc_t;
 
 static mdMisc_t g_misc = {0};
@@ -169,11 +169,9 @@ static void button_single_click_cb(void *arg, void *priv)
         misc_led_blink(1, 1000);
         wifi_clear_timeout();
         http_clear_timeout();
-    }else if(system_get_mode() != MODE_CONFIG){
+    } else if (system_get_mode() != MODE_CONFIG) {
         sleep_set_wakeup_todo(WAKEUP_TODO_CONFIG, 0);
-        esp_sleep_enable_timer_wakeup(100000ULL);
-        session_log_close_for_sleep();
-        esp_deep_sleep_start();
+        g_misc.sleep_req_flag = true;
     }
 }
 
@@ -423,26 +421,44 @@ static int  get_adc_voltage_mv()
     esp_err_t ret = ESP_OK;
     int voltage = 0;
     int sum = 0;
-    int raw;
+    int raw = 0;
+    int valid_samples = 0;
     uint8_t n = ADC_SUM_N;
 
-    // misc_io_set(BATTERY_POWER_IO, BATTERY_POWER_ON);
-    // vTaskDelay(pdMS_TO_TICKS(50));
-    while (n) {
+    if (!g_misc.adc2_unit_handle || !g_misc.adc2_cali_handle) {
+        ESP_LOGW(TAG, "ADC2 battery channel not initialized");
+        return 0;
+    }
+
+    while (n--) {
+        int retries = 0;
+        const int max_retries = 20;
+        raw = 0;
         do {
             ret = adc_oneshot_read(g_misc.adc2_unit_handle, BATTERY_DET_ADC2_CHN, &raw);
-        } while (ret == ESP_ERR_INVALID_STATE);
-        if (g_misc.adc2_cali_handle) {
-            raw = MIN(raw, 4000);
-            ESP_ERROR_CHECK(adc_cali_raw_to_voltage(g_misc.adc2_cali_handle, raw, &voltage));
-            n--;
-            // ESP_LOGI(TAG, "voltage %d raw %d", voltage, raw);
+            if (ret == ESP_OK) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+        } while (++retries < max_retries);
+
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "ADC2 battery read failed after %d retries: %s",
+                     retries, esp_err_to_name(ret));
+            continue;
         }
-        sum += voltage;
+        raw = MAX(0, MIN(raw, 4000));
+        if (adc_cali_raw_to_voltage(g_misc.adc2_cali_handle, raw, &voltage) == ESP_OK) {
+            sum += voltage;
+            valid_samples++;
+        }
     }
-    // misc_io_set(BATTERY_POWER_IO, BATTERY_POWER_OFF);
-    voltage = sum / ADC_SUM_N;
-    return voltage;
+
+    if (valid_samples == 0) {
+        ESP_LOGW(TAG, "ADC2 battery sampling got 0 valid samples");
+        return 0;
+    }
+    return sum / valid_samples;
 }
 
 static void adc_start()
@@ -570,6 +586,11 @@ uint8_t misc_get_light_value_rate()
     bool prev_light_state = false;
     LED_MODE_E prev_mode = LED_MODE_LIGHT;
 
+    if (!g_misc.adc1_unit_handle) {
+        ESP_LOGW(TAG, "ADC1 light channel not initialized");
+        return 0;
+    }
+
     // misc_io_set(LIGHT_POWER_IO, LIGHT_POWER_ON);
     // vTaskDelay(pdMS_TO_TICKS(20));
 
@@ -592,16 +613,21 @@ uint8_t misc_get_light_value_rate()
         }
     }
 
-    while (n) {
+    int valid_samples = 0;
+    while (n--) {
+        int retries = 0;
+        raw = 0;
         do {
             ret = adc_oneshot_read(g_misc.adc1_unit_handle, LIGHT_DET_ADC1_CHN, &raw);
-        } while (ret == ESP_ERR_INVALID_STATE);
-        if (g_misc.adc1_cali_handle) {
-            ESP_ERROR_CHECK(adc_cali_raw_to_voltage(g_misc.adc1_cali_handle, raw, &voltage));
-            sum += voltage;
-            n--;
-            // vTaskDelay(pdMS_TO_TICKS(1));
-            // ESP_LOGI(TAG, "voltage %d", voltage);
+            if (ret == ESP_OK) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+        } while (++retries < 10);
+        if (ret == ESP_OK && g_misc.adc1_cali_handle &&
+            adc_cali_raw_to_voltage(g_misc.adc1_cali_handle, raw, &voltage) == ESP_OK) {
+            sum += (uint32_t)voltage;
+            valid_samples++;
         }
     }
 
@@ -616,7 +642,7 @@ uint8_t misc_get_light_value_rate()
     }
 
     // misc_io_set(LIGHT_POWER_IO, LIGHT_POWER_OFF);
-    voltage = sum / ADC_SUM_N;
+    voltage = (valid_samples > 0) ? (int)(sum / (uint32_t)valid_samples) : 0;
     voltage = MIN(MAX(voltage, LIGHT_MIN_SENS), LIGHT_MAX_SENS);
     rate = (uint8_t)((voltage - LIGHT_MIN_SENS) * 100 / (LIGHT_MAX_SENS - LIGHT_MIN_SENS));
     ESP_LOGI(TAG, "light voltage rate %d", rate);
@@ -643,8 +669,30 @@ uint8_t  misc_get_battery_voltage_rate()
 
 int misc_get_battery_voltage()
 {
-    if (g_misc.voltage == 0) {
-        g_misc.voltage = get_adc_voltage_mv() * 2;
+    static int64_t s_last_sample_us = 0;
+    static int64_t s_last_fail_us = 0;
+    const int64_t now_us = esp_timer_get_time();
+
+    /* Avoid blocking 1-2s per frame in MODE_UPLOAD / active Wi-Fi when ADC2
+     * previously failed (5s cooldown). In MODE_CONFIG, refresh cached readings
+     * periodically (>30s) so the Web UI does not display permanently stale values. */
+    bool need_sample = (g_misc.voltage == 0);
+    if (!need_sample && system_get_mode() == MODE_CONFIG &&
+        (now_us - s_last_sample_us) > 30LL * 1000000LL) {
+        need_sample = true;
+    }
+    if (need_sample && s_last_fail_us != 0 && (now_us - s_last_fail_us) < 5LL * 1000000LL) {
+        return g_misc.voltage;
+    }
+    if (need_sample) {
+        int mv = get_adc_voltage_mv() * 2;
+        if (mv > 0) {
+            g_misc.voltage = mv;
+            s_last_sample_us = now_us;
+            s_last_fail_us = 0;
+        } else {
+            s_last_fail_us = now_us;
+        }
     }
     return g_misc.voltage;
 }
@@ -939,6 +987,10 @@ static void misc_task()
                 system_restart();
             }
         }
+        if (g_misc.sleep_req_flag && !g_misc.reset_flag) {
+            g_misc.sleep_req_flag = false;
+            sleep_start();
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
         pir_int_trigger();
     }
@@ -948,11 +1000,15 @@ static void misc_task()
 void misc_open(uint8_t* mode)
 {
     // memset(&g_misc, 0, sizeof(g_misc));
-    misc_sensor_power_on(0);
+    g_misc.sleep_req_flag = false;
+    misc_sensor_power_on(20);
     adc_start();
+    /* Pre-sample unloaded ADC2 battery voltage in ALL modes before Wi-Fi
+     * starts (avoids ESP32-S3 ADC2/Wi-Fi arbiter conflict and MODE_UPLOAD stall). */
+    (void)misc_get_battery_voltage();
     button_start();
     pwm_config();
-    xTaskCreatePinnedToCore((TaskFunction_t)misc_task, "misc_task", 2560, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore((TaskFunction_t)misc_task, "misc_task", 4096, NULL, 4, NULL, 1);
     g_misc.isInit = 1;
     debug_cmd_add(g_cmd, sizeof(g_cmd) / sizeof(esp_console_cmd_t));
     time_t now;

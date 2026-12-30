@@ -34,6 +34,7 @@
  */
 typedef struct mdWifi {
     bool bInit;                 ///< Initialization flag
+    wifi_mode_t mode;           ///< Configured Wi-Fi mode
     EventGroupHandle_t eventGroup; ///< Event group for connection state
     bool isConnected;           ///< Current connection status
     uint32_t apTimeoutSeconds;  ///< AP mode inactivity timer
@@ -77,10 +78,17 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     /* Sta mode */
     if (event_id == WIFI_EVENT_STA_START) {
         ESP_LOGI(TAG, "WIFI_EVENT_STA_START");
-        wifi->staWanted = wifi->staHasSsid;
-        wifi->staRetry = 0;
-        if (!netModule_is_mmwifi() && wifi->staWanted) {
-            esp_wifi_connect();
+        if (!netModule_is_mmwifi()) {
+            wifi->staWanted = wifi->staHasSsid;
+            wifi->staRetry = 0;
+            if (wifi->staWanted) {
+                esp_wifi_connect();
+            } else if (wifi->mode & WIFI_MODE_AP) {
+                /* Offline APSTA/CONFIG mode with no STA SSID: release push_task
+                 * immediately so manual button snapshots fall back to LittleFS
+                 * instead of blocking for PUSH_READY_TIMEOUT_MS (90s). */
+                push_exit();
+            }
         }
     }
     if (event_id == WIFI_EVENT_STA_STOP) {
@@ -91,28 +99,39 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         }
     }
     if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        bool was_connected = wifi->isConnected;
         ESP_LOGI(TAG, "WIFI_EVENT_STA_DISCONNECTED");
         xEventGroupClearBits(wifi->eventGroup, WIFI_STA_CONNECT_BIT | WIFI_STA_LINK_UP_BIT);
         xEventGroupSetBits(wifi->eventGroup, WIFI_STA_DISCONNECT_BIT);
         wifi->isConnected = false;
-        push_stop();
-        /* One rejection used to leave the session offline; retry with a
-         * backoff so a configured broker stays reachable in config mode.
-         * Hold retries while a blocking scan is running so scan_start never
-         * races with esp_wifi_connect(). */
-        if (wifi->staWanted && !wifi->scanInProgress &&
-            wifi->staRetry < WIFI_STA_RECONNECT_MAX) {
-            if (wifi->staRetryTimer == NULL) {
-                const esp_timer_create_args_t args = {
-                    .callback = sta_retry_timer_cb,
-                    .arg = wifi,
-                    .name = "sta_retry",
-                };
-                esp_timer_create(&args, &wifi->staRetryTimer);
+        if (was_connected || netModule_is_mmwifi()) {
+            /* Link-loss callback runs on sys_evt; skip TCP TX drain to avoid
+             * stalling the default event loop. */
+            push_stop_ex(false);
+        }
+        /* Background STA reconnect timer is only for 2.4G Wi-Fi in APSTA/CONFIG
+         * mode. In STA-only modes (MODE_SNAPSHOT/SCHEDULE/UPLOAD), wifi_wait_open()
+         * owns the retry budget so it never races with staRetryTimer; HaLow manages
+         * its own association independently. */
+        if (!netModule_is_mmwifi() && (wifi->mode & WIFI_MODE_AP) &&
+            wifi->staWanted && !wifi->scanInProgress) {
+            if (wifi->staRetry < WIFI_STA_RECONNECT_MAX) {
+                if (wifi->staRetryTimer == NULL) {
+                    const esp_timer_create_args_t args = {
+                        .callback = sta_retry_timer_cb,
+                        .arg = wifi,
+                        .name = "sta_retry",
+                    };
+                    esp_timer_create(&args, &wifi->staRetryTimer);
+                }
+                wifi->staRetry++;
+                esp_timer_stop(wifi->staRetryTimer);
+                esp_timer_start_once(wifi->staRetryTimer, WIFI_STA_RECONNECT_DELAY_MS * 1000ULL);
+            } else {
+                /* Exhausted APSTA reconnect budget: release push_task so any
+                 * queued CONFIG-mode button photo flushes to LittleFS. */
+                push_exit();
             }
-            wifi->staRetry++;
-            esp_timer_stop(wifi->staRetryTimer);
-            esp_timer_start_once(wifi->staRetryTimer, WIFI_STA_RECONNECT_DELAY_MS * 1000ULL);
         }
     }
     if (event_id == WIFI_EVENT_STA_CONNECTED) {
@@ -142,10 +161,13 @@ static void ip_event_handler(void *arg, esp_event_base_t event_base, int32_t eve
         ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
         wifi->isConnected = true;
         xEventGroupClearBits(wifi->eventGroup, WIFI_STA_DISCONNECT_BIT);
-        xEventGroupSetBits(wifi->eventGroup, WIFI_STA_CONNECT_BIT);
-        if(system_get_mode() != MODE_SCHEDULE){
-            system_ntp_time(false);
+        /* Spawn async NTP BEFORE setting WIFI_STA_CONNECT_BIT so another core
+         * waking from wifi_wait_open() and calling system_ntp_wait_done() is
+         * guaranteed to see the NTP task already active. */
+        if (system_get_mode() != MODE_SCHEDULE) {
+            system_ntp_time_async(false);
         }
+        xEventGroupSetBits(wifi->eventGroup, WIFI_STA_CONNECT_BIT);
         push_start();
     }
 }
@@ -232,8 +254,9 @@ static void wifi_cfg_sta(const char *ssid, const char *password)
 static void sta_retry_timer_cb(void *arg)
 {
     mdWifi_t *wifi = (mdWifi_t *)arg;
-    if (wifi->staWanted && !wifi->scanInProgress && !wifi->isConnected) {
+    if (!netModule_is_mmwifi() && wifi->staWanted && !wifi->scanInProgress && !wifi->isConnected) {
         ESP_LOGI(TAG, "STA reconnecting... (%d/%d)", wifi->staRetry, WIFI_STA_RECONNECT_MAX);
+        xEventGroupClearBits(wifi->eventGroup, WIFI_STA_DISCONNECT_BIT);
         esp_wifi_connect();
     }
 }
@@ -477,7 +500,7 @@ static esp_console_cmd_t g_cmd[] = {
  * Initialize WiFi module
  * @param mode WiFi mode (WIFI_MODE_APSTA, WIFI_MODE_AP, WIFI_MODE_STA)
  */
-void wifi_open(wifi_mode_t mode)
+static void wifi_open_internal(wifi_mode_t mode, bool wait_sta)
 {
     if (g_wifi.bInit) {
         return;
@@ -487,6 +510,7 @@ void wifi_open(wifi_mode_t mode)
     deviceInfo_t device;
 
     memset(&g_wifi, 0, sizeof(g_wifi));
+    g_wifi.mode = mode;
     g_wifi.eventGroup = xEventGroupCreate();
     cfg_get_device_info(&device);
     ESP_LOGI(TAG, "mac string: %s", device.mac);
@@ -540,36 +564,93 @@ void wifi_open(wifi_mode_t mode)
 
     ESP_LOGI(TAG, "wifi init finished.");
     debug_cmd_add(g_cmd, sizeof(g_cmd) / sizeof(esp_console_cmd_t));
-    if (!(mode & WIFI_MODE_AP)) {
-        if (!netModule_is_mmwifi() && g_wifi.staHasSsid) {
+    g_wifi.bInit = true;
+
+    if (wait_sta) {
+        wifi_wait_open();
+    }
+}
+
+void wifi_wait_open(void)
+{
+    if (!g_wifi.bInit) {
+        return;
+    }
+    if (!(g_wifi.mode & WIFI_MODE_AP)) {
+        if (!netModule_is_mmwifi()) {
+            if (!g_wifi.staHasSsid) {
+                push_exit();
+                return;
+            }
+            if (g_wifi.isConnected) {
+                return;
+            }
             int retry_count = 0;
             EventBits_t event_bits;
-            
+
             while (retry_count < WIFI_STA_CONNECT_MAX_RETRIES) {
-                event_bits = xEventGroupWaitBits(g_wifi.eventGroup, 
-                                                WIFI_STA_DISCONNECT_BIT | WIFI_STA_CONNECT_BIT, 
-                                                false, 
-                                                false, 
+                event_bits = xEventGroupWaitBits(g_wifi.eventGroup,
+                                                WIFI_STA_DISCONNECT_BIT | WIFI_STA_CONNECT_BIT,
+                                                false,
+                                                false,
                                                 pdMS_TO_TICKS(WIFI_STA_CHECK_TIMEOUT_MS));
-                                                
+
                 if (event_bits & WIFI_STA_CONNECT_BIT) {
-                    // Connected, no need to retry
                     break;
                 } else if (event_bits & WIFI_STA_DISCONNECT_BIT) {
-                    // Disconnected, retry
-                    ESP_LOGI(TAG, "Disconnected from WiFi. Retrying connection... (%d/%d)\n", retry_count + 1, WIFI_STA_CONNECT_MAX_RETRIES);
-                    esp_wifi_connect();
+                    xEventGroupClearBits(g_wifi.eventGroup, WIFI_STA_DISCONNECT_BIT);
+                    if (g_wifi.staRetryTimer) {
+                        esp_timer_stop(g_wifi.staRetryTimer);
+                    }
                     retry_count++;
+                    if (retry_count >= WIFI_STA_CONNECT_MAX_RETRIES) {
+                        break;
+                    }
+                    ESP_LOGI(TAG, "Disconnected from WiFi. Retrying connection... (%d/%d)",
+                             retry_count, WIFI_STA_CONNECT_MAX_RETRIES);
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    esp_wifi_connect();
                 } else {
-                    // Timeout occurred, consider as a disconnect and retry
-                    ESP_LOGI(TAG, "Timeout waiting for WiFi event. Retrying connection... (%d/%d)\n", retry_count + 1, WIFI_STA_CONNECT_MAX_RETRIES);
-                    esp_wifi_connect();
+                    xEventGroupClearBits(g_wifi.eventGroup, WIFI_STA_DISCONNECT_BIT);
                     retry_count++;
+                    if (retry_count >= WIFI_STA_CONNECT_MAX_RETRIES) {
+                        break;
+                    }
+                    ESP_LOGI(TAG, "Timeout waiting for WiFi event. Retrying connection... (%d/%d)",
+                             retry_count, WIFI_STA_CONNECT_MAX_RETRIES);
+                    esp_wifi_connect();
                 }
+            }
+            if (!g_wifi.isConnected) {
+                g_wifi.staWanted = false;
+                if (g_wifi.staRetryTimer) {
+                    esp_timer_stop(g_wifi.staRetryTimer);
+                }
+                ESP_LOGW(TAG, "STA connection failed after %d attempts; releasing push task", retry_count);
+                push_exit();
+            }
+        } else {
+            /* HaLow STA mode: when waiting specifically for NTP sync in
+             * non-instant upload mode, wait for IP (or disconnect) so
+             * system_ntp_wait_done() does not race ahead of got-IP. */
+            if (g_wifi.staHasSsid && !g_wifi.isConnected && system_needs_ntp_sync()) {
+                xEventGroupWaitBits(g_wifi.eventGroup,
+                                    WIFI_STA_CONNECT_BIT | WIFI_STA_DISCONNECT_BIT,
+                                    false, false,
+                                    pdMS_TO_TICKS(WIFI_STA_CONNECT_TIMEOUT_MS));
             }
         }
     }
-    g_wifi.bInit = true;
+}
+
+void wifi_open(wifi_mode_t mode)
+{
+    wifi_open_internal(mode, true);
+}
+
+void wifi_open_async(wifi_mode_t mode)
+{
+    wifi_open_internal(mode, false);
 }
 
 /**
@@ -639,13 +720,20 @@ bool wifi_sta_is_connected()
 void wifi_close()
 {
     if (g_wifi.bInit) {
+        g_wifi.bInit = false;
+        g_wifi.staWanted = false;
+        if (g_wifi.staRetryTimer) {
+            esp_timer_stop(g_wifi.staRetryTimer);
+        }
+        if (g_wifi.timer) {
+            esp_timer_stop(g_wifi.timer);
+        }
         esp_wifi_stop();
 #if CONFIG_CT_NET_HALOW
         if(netModule_is_mmwifi())
             mm_wifi_shutdown();
 #endif
     }
-
 }
 
 esp_err_t wifi_scan_blocking(const wifi_scan_config_t *cfg,

@@ -104,6 +104,31 @@ esp_err_t system_set_time(timeAttr_t *tAttr);
 int system_get_time_delta();
 
 /**
+ * Initialize NTP synchronization primitives (call single-threaded in common_init).
+ */
+void system_ntp_init(void);
+
+/**
+ * Check whether periodic NTP sync is currently enabled and due.
+ */
+bool system_needs_ntp_sync(void);
+
+/**
+ * Mark external PCF8563T RTC as needing sync from system clock.
+ */
+void system_mark_rtc_sync_pending(void);
+
+/**
+ * Atomically read and clear the pending external-RTC sync flag.
+ */
+bool system_consume_rtc_sync_pending(void);
+
+/**
+ * Returns true if cold-boot PSRAM self-test explicitly failed.
+ */
+bool system_psram_selftest_failed(void);
+
+/**
  * System get ntp sync flag.
  */
 int system_get_ntp_sync_flag();
@@ -128,6 +153,39 @@ esp_err_t system_set_timezone(const char *tz);
  * @return ESP_OK on success, error code otherwise
  */
 esp_err_t system_ntp_time(bool force_sync);
+
+/**
+ * Trigger NTP time synchronization asynchronously without blocking the caller
+ * (e.g. ip_event_handler). Returns immediately if NTP is disabled or already
+ * synchronized within the last 24h.
+ * @param force_sync If true, force synchronization even if NTP synchronization is disabled
+ */
+void system_ntp_time_async(bool force_sync);
+
+/**
+ * Request any in-flight async NTP sync task to stop and wait until it has
+ * deinitialized SNTP and exited. Returns immediately if no async NTP task is running.
+ */
+void system_ntp_stop_and_wait(uint32_t timeout_ms);
+
+/**
+ * Wait for an in-flight async NTP sync task to finish naturally (without aborting it).
+ * Used when network was brought up specifically for NTP sync (e.g. uploadMode == 1).
+ */
+void system_ntp_wait_done(uint32_t timeout_ms);
+
+/**
+ * Run a non-destructive cold-boot PSRAM self-test covering initialization,
+ * capacity (>= 8 MB), power-of-two address-line aliasing (A0..A22), and
+ * multi-bank stride write/readback verification. Result is persisted in RTC RAM.
+ * @return ESP_OK on pass, error code otherwise
+ */
+esp_err_t system_psram_cold_boot_selftest(void);
+
+/**
+ * Human-readable status of the cold-boot PSRAM self-test ("PASS", "FAIL", "N/A").
+ */
+const char *system_get_psram_selftest_str(void);
 
 /**
  * Get firmware version string

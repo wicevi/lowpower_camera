@@ -158,6 +158,7 @@ static void print_system_info(void)
            board_has_ext_rtc() ? "yes" : "no",
            board_rtc_online() ? "yes" : "no");
     printf("  Firmware Version: %s\n", device.softVersion);
+    printf("  PSRAM Cold-Boot Self-Test: %s\n", system_get_psram_selftest_str());
     printf("  Camera Backend: %s\n", device.camera);
     printf("  Network Module: %s\n", device.netmod[0] ? device.netmod : "N/A");
     printf("  Country Code: %s\n", device.countryCode);
@@ -228,6 +229,11 @@ static modeSel_e handle_power_on_reset(void)
         comp_init();
     }
     system_set_temporary_mode(MODE_UNDEFINED);
+    /* Run full-span PSRAM self-test once on cold boot alongside module detection,
+     * avoiding the 459 ms CONFIG_SPIRAM_MEMTEST penalty on every deep-sleep wakeup. */
+    if (system_psram_cold_boot_selftest() != ESP_OK) {
+        ESP_LOGE(TAG, "Cold-boot PSRAM self-test FAILED (status persisted for system info)");
+    }
     netModule_check();
     return MODE_SCHEDULE;
 }
@@ -374,6 +380,7 @@ static void common_init(void)
     #endif
     cfg_init();
     board_hw_init();
+    system_ntp_init();
     sleep_open();
 }
 
@@ -394,26 +401,50 @@ static void handle_snapshot_mode(snapType_e snapType, QueueHandle_t xQueueMqtt,
     system_get_ntp_sync(&ntp_sync);
     cfg_get_upload_attr(&upload);
     
-    need_netModule = ntp_sync.enable || upload.uploadMode == 0; //If the NTP synchronization is enabled or the upload mode is instant upload, the network module is needed.
+    need_netModule = (upload.uploadMode == 0) || system_needs_ntp_sync(); // Only wake network for instant upload or when NTP sync is enabled and due.
 
     ESP_LOGI(TAG,"ntp_sync.enable: %d", ntp_sync.enable);
     ESP_LOGI(TAG, "upload.uploadMode: %d", upload.uploadMode);
     ESP_LOGI(TAG, "need_netModule: %d", need_netModule);
 
+    esp_err_t cam_err = ESP_OK;
     if (need_netModule) {
-        camera_open(NULL, xQueueMqtt); //If the network module is needed, the camera send the image to the MQTT server.
+        /* Sample unloaded ADC2 battery voltage BEFORE Wi-Fi starts (avoids
+         * ESP32-S3 ADC2/Wi-Fi arbiter conflict and fill-LED load sag). */
+        misc_sensor_power_on(20);
+        (void)misc_get_battery_voltage();
+
+        /* Pipeline 2.4G Wi-Fi bring-up (assoc + DHCP + MQTT/TLS handshake)
+         * in parallel with camera_open() + camWarmupMs so network latency overlaps
+         * with sensor warmup. sleep_wait_event_bits() runs only after camera_snapshot()
+         * has enqueued the frame and cleared SLEEP_SNAPSHOT_STOP_BIT. */
+        netModule_open_async(main_mode);
+        cam_err = camera_open(NULL, xQueueMqtt);
     } else {
-        camera_open(NULL, xQueueStorage); //If the network module is not needed, the camera send the image to the storage.
+        cam_err = camera_open(NULL, xQueueStorage); //If the network module is not needed, the camera send the image to the storage.
     }
 
-    camera_snapshot(snapType, 1);
-    camera_close();
-    misc_flash_led_close();
-    
-    if (need_netModule) {
-        netModule_open(main_mode);
+    if (cam_err == ESP_OK) {
+        camera_snapshot(snapType, 1);
+        camera_close();
+    } else {
+        ESP_LOGE(TAG, "camera_open failed in snapshot mode; skipping snapshot");
     }
-    
+    misc_flash_led_close();
+
+    if (need_netModule) {
+        netModule_wait_open(main_mode);
+        /* When uploadMode == 1, network was brought up specifically for NTP
+         * sync (image is saved locally, not uploaded now); let async NTP finish
+         * before entering sleep_start(). */
+        if (upload.uploadMode != 0 && ntp_sync.enable) {
+            system_ntp_wait_done(10000);
+        }
+    }
+
+    if (cam_err == ESP_OK) {
+        ota_confirm_running_app();
+    }
     sleep_wait_event_bits(SLEEP_SNAPSHOT_STOP_BIT | SLEEP_STORAGE_UPLOAD_STOP_BIT, true);
 }
 
@@ -440,9 +471,15 @@ static void handle_config_mode(snapType_e snapType, QueueHandle_t xQueueMqtt)
      * so startup overhead (e.g. HaLow init) never eats into the idle window. */
     wifi_clear_timeout();
     http_clear_timeout();
-    camera_open(NULL, xQueueMqtt);
-    if (snapType == SNAP_BUTTON) {
-        camera_snapshot(snapType, 1);
+    esp_err_t cam_err = camera_open(NULL, xQueueMqtt);
+    /* Core HTTP/network/CT-Prov/camera stack is up; safe to confirm OTA image. */
+    if (cam_err == ESP_OK) {
+        ota_confirm_running_app();
+        if (snapType == SNAP_BUTTON) {
+            camera_snapshot(snapType, 1);
+        }
+    } else {
+        ESP_LOGE(TAG, "camera_open failed in config mode; deferring OTA confirm");
     }
     /* No DPP in progress until double-click clears this bit. */
     sleep_set_event_bits(SLEEP_DPP_DONE_BIT);
@@ -460,6 +497,7 @@ static void handle_schedule_mode(void)
     
     netModule_open(main_mode);
     system_schedule_todo();
+    ota_confirm_running_app();
     sleep_wait_event_bits(SLEEP_SCHEDULE_DONE_BIT | SLEEP_STORAGE_UPLOAD_STOP_BIT, true);
 }
 
@@ -472,6 +510,7 @@ static void handle_upload_mode(void)
     
     netModule_open(main_mode);
     system_upload_todo();
+    ota_confirm_running_app();
     sleep_wait_event_bits(SLEEP_STORAGE_UPLOAD_STOP_BIT, true);
 }
 
@@ -538,7 +577,6 @@ void app_main(void)
     // Handle sleep mode early exit
     if (main_mode == MODE_SLEEP) {
         ESP_LOGI(TAG, "sleep mode");
-        ota_confirm_running_app();
         sleep_start();
         return;
     }
@@ -550,9 +588,6 @@ void app_main(void)
         ESP_LOGE(TAG, "Failed to initialize queues and services: %s", esp_err_to_name(ret));
         goto cleanup;
     }
-
-    // Boot and core services initialized cleanly; confirm OTA image if pending verify
-    ota_confirm_running_app();
 
     // Handle different operational modes
     // main_mode = MODE_CONFIG; //TODO: for test

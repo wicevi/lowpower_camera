@@ -21,10 +21,16 @@ void mqtt_open(void);
 void mqtt_close(void);
 void mqtt_start(void);
 void mqtt_stop(void);
+void mqtt_stop_ex(bool drain_tx);
 void mqtt_restart(void);
 bool mqtt_is_connected(void);
 esp_err_t mqtt_publish_node(queueNode_t *node);
-char *push_build_json_payload(queueNode_t *node);
+/**
+ * Build JSON image payload in-place in the reusable PSRAM send buffer.
+ * Caller must NOT free the returned pointer (owned by push/mqtt module;
+ * valid until the next call from push_task).
+ */
+char *push_build_json_payload(queueNode_t *node, size_t *out_len);
 
 #ifdef __cplusplus
 }

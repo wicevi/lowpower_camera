@@ -12,6 +12,7 @@
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "freertos/semphr.h"
 
 #include "storage.h"
@@ -21,9 +22,10 @@
 
 #define SESSION_LOG_SLOT_CURRENT 0
 
-static FILE *s_log_fp;
+static FILE *volatile s_log_fp;
 static SemaphoreHandle_t s_log_mutex;
-static vprintf_like_t s_prev_vprintf;
+static vprintf_like_t volatile s_prev_vprintf;
+static bool s_in_file_io = false;
 static bool s_inited;
 
 static void session_log_build_path(char *buf, size_t buflen, int slot)
@@ -77,17 +79,25 @@ static int session_log_vprintf(const char *fmt, va_list args)
 {
     va_list copy;
     int ret;
+    vprintf_like_t prev = s_prev_vprintf;
 
     va_copy(copy, args);
-    ret = s_prev_vprintf ? s_prev_vprintf(fmt, copy) : vprintf(fmt, copy);
+    ret = prev ? prev(fmt, copy) : vprintf(fmt, copy);
     va_end(copy);
 
-    if (s_log_fp && s_log_mutex) {
+    if (s_log_fp && s_log_mutex &&
+        !xPortInIsrContext() &&
+        xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
         if (xSemaphoreTakeRecursive(s_log_mutex, portMAX_DELAY) == pdTRUE) {
-            va_copy(copy, args);
-            (void)vfprintf(s_log_fp, fmt, copy);
-            va_end(copy);
-            (void)fflush(s_log_fp);
+            FILE *fp = s_log_fp;
+            if (fp && !s_in_file_io) {
+                s_in_file_io = true;
+                va_copy(copy, args);
+                (void)vfprintf(fp, fmt, copy);
+                va_end(copy);
+                (void)fflush(fp);
+                s_in_file_io = false;
+            }
             xSemaphoreGiveRecursive(s_log_mutex);
         }
     }
@@ -131,12 +141,36 @@ void session_log_flush(void)
         return;
     }
     if (xSemaphoreTakeRecursive(s_log_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        fflush(s_log_fp);
-        int fd = fileno(s_log_fp);
+        FILE *fp = s_log_fp;
+        if (fp && !s_in_file_io) {
+            s_in_file_io = true;
+            fflush(fp);
+            int fd = fileno(fp);
+            if (fd >= 0) {
+                (void)fsync(fd);
+            }
+            s_in_file_io = false;
+        }
+        xSemaphoreGiveRecursive(s_log_mutex);
+    }
+}
+
+static void session_log_close_fp_locked(void)
+{
+    FILE *fp = s_log_fp;
+    if (!fp) {
+        return;
+    }
+    s_log_fp = NULL;
+    if (!s_in_file_io) {
+        s_in_file_io = true;
+        fflush(fp);
+        int fd = fileno(fp);
         if (fd >= 0) {
             (void)fsync(fd);
         }
-        xSemaphoreGiveRecursive(s_log_mutex);
+        fclose(fp);
+        s_in_file_io = false;
     }
 }
 
@@ -149,15 +183,7 @@ bool session_log_pause_for_stat(void)
         return false;
     }
 
-    if (s_log_fp) {
-        fflush(s_log_fp);
-        int fd = fileno(s_log_fp);
-        if (fd >= 0) {
-            (void)fsync(fd);
-        }
-        fclose(s_log_fp);
-        s_log_fp = NULL;
-    }
+    session_log_close_fp_locked();
     return true; /* mutex still held */
 }
 
@@ -174,20 +200,6 @@ void session_log_resume_after_stat(bool paused)
         ESP_LOGE(TAG_SESSION_LOG, "resume open %s failed", path);
     }
     xSemaphoreGiveRecursive(s_log_mutex);
-}
-
-static void session_log_close_fp_locked(void)
-{
-    if (!s_log_fp) {
-        return;
-    }
-    fflush(s_log_fp);
-    int fd = fileno(s_log_fp);
-    if (fd >= 0) {
-        (void)fsync(fd);
-    }
-    fclose(s_log_fp);
-    s_log_fp = NULL;
 }
 
 void session_log_close_for_sleep(void)
@@ -260,15 +272,7 @@ esp_err_t session_log_http_export(httpd_req_t *req)
         return httpd_resp_sendstr(req, "Log busy, retry.");
     }
 
-    if (s_log_fp) {
-        fflush(s_log_fp);
-        int fd = fileno(s_log_fp);
-        if (fd >= 0) {
-            (void)fsync(fd);
-        }
-        fclose(s_log_fp);
-        s_log_fp = NULL;
-    }
+    session_log_close_fp_locked();
 
     bool any = false;
     for (int slot = 0; slot < SESSION_LOG_BOOT_SLOTS; slot++) {

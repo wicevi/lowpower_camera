@@ -9,6 +9,8 @@
 #include "cat1.h"
 #include "camera.h"
 #include "ota.h"
+#include "board_hw.h"
+#include "rtc_pcf8563.h"
 #include <stdlib.h>
 
 #define NVS_CFG_UNDEFINED "undefined"
@@ -1399,6 +1401,24 @@ esp_err_t cfg_import(char *data, size_t len)
         out = ESP_FAIL;
     }
     mutex_unlock();
+    if (out == ESP_OK) {
+        char old_tz[32] = {0};
+        char new_tz[32] = {0};
+        const char *env_tz = getenv("TZ");
+        if (env_tz) {
+            strncpy(old_tz, env_tz, sizeof(old_tz) - 1);
+        }
+        cfg_get_timezone(new_tz);
+        if (new_tz[0] != '\0' && strcmp(old_tz, new_tz) != 0) {
+            system_set_timezone(new_tz);
+            system_mark_rtc_sync_pending();
+            if (board_has_ext_rtc() && board_rtc_online()) {
+                if (rtc_sync_from_system() == ESP_OK) {
+                    (void)system_consume_rtc_sync_pending();
+                }
+            }
+        }
+    }
     iniparser_freedict(d);
     return out;
 }
